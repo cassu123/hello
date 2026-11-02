@@ -1,5 +1,6 @@
 package org.hello.reader.feature.reader
 
+import android.net.Uri
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -149,12 +150,13 @@ class ReaderViewModelTest {
         hasReadaloud: Boolean = type == BookMediaType.READALOUD,
         readingStatus: String? = null,
         readingStatusLabel: String? = null,
+        coverUrl: String? = null,
     ) = runBlocking {
         bookDao.upsertBooks(
             listOf(
                 BookEntity(
                     id = id, serverId = serverId, userId = userId, title = "Synced Book", authors = "[\"River Song\"]",
-                    narrators = "[]", coverUrl = null, description = null, mediaType = type, durationSeconds = 600L,
+                    narrators = "[]", coverUrl = coverUrl, description = null, mediaType = type, durationSeconds = 600L,
                     totalChapters = 1, downloadStatus = downloadStatus, downloadProgress = if (downloadStatus == DownloadStatus.DOWNLOADED) 1f else 0f,
                     localFilePath = filePath, tags = "[]", createdAt = 0L, lastOpenedAt = null, localAudioPath = audioPath,
                     hasAudiobook = hasAudiobook, hasEbook = hasEbook, hasReadaloud = hasReadaloud,
@@ -165,7 +167,10 @@ class ReaderViewModelTest {
     }
 
     /** Created through a real ViewModelStore so `store.clear()` runs the genuine onCleared path. */
-    private fun viewModel(bookId: String = "b1"): ReaderViewModel =
+    private fun viewModel(
+        bookId: String = "b1",
+        resolveArtwork: (suspend (String, String?, Long) -> Uri?)? = null,
+    ): ReaderViewModel =
         ViewModelProvider.create(
             store,
             object : ViewModelProvider.Factory {
@@ -180,6 +185,7 @@ class ReaderViewModelTest {
                         lookupWord = { lookup(it) },
                         playback = playback,
                         persistenceScope = persistenceScope,
+                        resolveArtwork = resolveArtwork,
                     ) as T
             },
         )[ReaderViewModel::class.java]
@@ -403,6 +409,11 @@ class ReaderViewModelTest {
     /** DataStore and MockWebServer run on real threads, so wait in real time, not runTest's virtual time. */
     private suspend fun <T> eventually(block: suspend () -> T): T =
         withContext(Dispatchers.Default.limitedParallelism(1)) { withTimeout(15_000) { block() } }
+
+    /** The late cover retry runs on a real IO thread, so poll in real time until it lands. */
+    private suspend fun awaitLateArtwork() = eventually {
+        while (audio.lastUpdatedArtworkUri == null) kotlinx.coroutines.delay(10)
+    }
 
     /**
      * Waits for the whole open sequence (load, saved speed, server sync) to finish, not just the
@@ -897,6 +908,9 @@ class ReaderViewModelTest {
         val speeds = mutableListOf<Float>()
         var lastPreparedFile: File? = null
         var lastPreparedTracks: List<org.hello.reader.core.engine.smil.AudioTrackItem> = emptyList()
+        var lastPreparedArtworkUri: String? = null
+        @Volatile var lastUpdatedArtworkUri: Uri? = null
+        var lastUpdatedArtworkExpectedBookId: String? = null
 
         override val hasLoadedMedia: Boolean = true
         override fun prepareFile(
@@ -909,6 +923,7 @@ class ReaderViewModelTest {
         ) {
             prepareCount++
             lastPreparedFile = audioFile
+            lastPreparedArtworkUri = artworkUri
         }
 
         override fun prepareTracks(
@@ -923,6 +938,11 @@ class ReaderViewModelTest {
             prepareCount++
             lastPreparedTracks = tracks
             lastPreparedFile = tracks.firstOrNull()?.file
+            lastPreparedArtworkUri = artworkUri
+        }
+        override fun updateArtwork(artworkUri: Uri, expectedBookId: String?) {
+            lastUpdatedArtworkUri = artworkUri
+            lastUpdatedArtworkExpectedBookId = expectedBookId
         }
         override fun play() { isPlaying = true }
         override fun pause() { isPlaying = false }
@@ -1230,5 +1250,142 @@ class ReaderViewModelTest {
             bookDao.observeBookById("b1", "s1", "u1").first { it?.readingStatus == "reading" }!!
         }
         assertEquals("Reading", promoted.readingStatusLabel)
+    }
+
+    @Test
+    fun `prepareTracks passes resolved local URI not raw remote coverUrl`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        val vm = viewModel(
+            bookId = "b1",
+            resolveArtwork = { id, url, timeoutMs ->
+                assertEquals("b1", id)
+                assertEquals(remoteCover, url)
+                assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeoutMs)
+                localCoverUri
+            },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        assertEquals(localCoverUri.toString(), audio.lastPreparedArtworkUri)
+        assertFalse(audio.lastPreparedArtworkUri == remoteCover)
+    }
+
+    @Test
+    fun `missing cover or timeout passes null artworkUri never raw coverUrl`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        val vm = viewModel(
+            bookId = "b1",
+            resolveArtwork = { _, _, _ -> null },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        assertNull(audio.lastPreparedArtworkUri)
+    }
+
+    @Test
+    fun `late arriving cover updates artwork when book is unchanged`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        var callCount = 0
+        val vm = viewModel(
+            bookId = "b1",
+            resolveArtwork = { id, _, timeoutMs ->
+                if (callCount++ == 0) {
+                    assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeoutMs)
+                    null // Simulate initial 2s timeout
+                } else {
+                    assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeoutMs)
+                    localCoverUri // Background resolution succeeds
+                }
+            },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        // Initial prepare had null artwork
+        assertNull(audio.lastPreparedArtworkUri)
+
+        // Eventually the background coroutine finishes and calls updateArtwork
+        awaitLateArtwork()
+        assertEquals(localCoverUri, audio.lastUpdatedArtworkUri)
+        assertEquals("b1", audio.lastUpdatedArtworkExpectedBookId)
+    }
+
+    @Test
+    fun `late arriving cover skips update if session cleared before cover arrives`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        val vm = viewModel(
+            bookId = "b1",
+            resolveArtwork = { id, _, _ ->
+                if (id == "b1") {
+                    kotlinx.coroutines.delay(200)
+                    localCoverUri
+                } else null
+            },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        // Close the reader before b1 cover arrives
+        store.clear()
+
+        // Advance virtual time past the delay
+        kotlinx.coroutines.delay(300)
+
+        // updateArtwork must NOT have been called
+        assertNull(audio.lastUpdatedArtworkUri)
+    }
+
+    @Test
+    fun `late retry uses LATE_ARTWORK_TIMEOUT_MS of 30_000L`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        val timeouts = mutableListOf<Long>()
+        val vm = viewModel(
+            bookId = "b1",
+            resolveArtwork = { id, _, timeoutMs ->
+                timeouts.add(timeoutMs)
+                if (timeouts.size == 1) {
+                    null // First attempt times out
+                } else {
+                    localCoverUri // Retry succeeds
+                }
+            },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        awaitLateArtwork()
+
+        assertEquals(2, timeouts.size)
+        assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeouts[0])
+        assertEquals(2_000L, ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS)
+        assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeouts[1])
+        assertEquals(30_000L, ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS)
+        assertEquals(localCoverUri, audio.lastUpdatedArtworkUri)
     }
 }

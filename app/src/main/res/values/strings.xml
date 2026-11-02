@@ -133,6 +133,8 @@
     <string name="clear_search_query">Clear search query</string>
     <string name="setting_always_show_back_to_reading">Always show \'Back to reading position\'</string>
     <string name="setting_always_show_back_to_reading_detail">Keep the resume pill visible while reading when narration is off-screen</string>
+    <string name="setting_keep_screen_on">Keep screen on</string>
+    <string name="setting_keep_screen_on_detail">Prevent the screen from sleeping while reading</string>
     <string name="books_shown_of_total">%1$d of %2$d</string>
     <string name="show_as_list">Show as list</string>
     <string name="show_as_grid">Show as grid</string>
@@ -313,6 +315,18 @@
     <string name="privacy_policy_hint">Zero data collection, no telemetry, direct-to-server</string>
     <string name="open_source_licenses">Open Source Licenses</string>
     <string name="open_source_licenses_hint">Open source notices, font licenses &amp; disclaimer</string>
+    <string name="whats_new">What\'s New</string>
+    <string name="whats_new_version_title">What\'s New in %1$s</string>
+    <string name="whats_new_subtitle">Recent updates and improvements</string>
+    <string name="whats_new_got_it">Got it</string>
+    <string name="whats_new_tag_new">New</string>
+    <string name="whats_new_tag_faster">Faster</string>
+    <string name="whats_new_tag_fixed">Fixed</string>
+    <string name="whats_new_v3_item_1">Downloaded Books home-screen widget</string>
+    <string name="whats_new_v3_item_2">Keep screen on, and controls that hide during playback</string>
+    <string name="whats_new_v3_item_3">Books reopen much more quickly when you return to the app</string>
+    <string name="whats_new_v3_item_4">Android Auto library, plus book covers in the car and notifications</string>
+    <string name="whats_new_v3_item_5">Page turns during narration, backward page flips, and words being cut off</string>
     <string name="privacy_login_notice">Hello Reader connects directly to your Storyteller server. Your credentials and reading data are never tracked, shared, or processed by us.</string>
     <string name="action_close">Close</string>
     <string name="custom_day_theme_name">Custom Day</string>
@@ -502,6 +516,13 @@
     <string name="widget_empty_title">No book in progress</string>
     <string name="widget_empty_subtitle">Open a book to continue reading here</string>
     <string name="widget_resume">Resume</string>
+
+    <!-- Home-Screen Downloaded Books Widget -->
+    <string name="widget_downloaded_books_name">Downloaded Books</string>
+    <string name="widget_downloaded_books_desc">Browse and open your downloaded books directly from your home screen.</string>
+    <string name="widget_downloaded_empty_title">No downloaded books</string>
+    <string name="widget_downloaded_empty_subtitle">Download books in the app to access them quickly here</string>
+    <string name="widget_downloaded_open_app">Open Hello Reader</string>
 
     <!-- Reader Brightness Slider -->
     <string name="sheet_brightness">Brightness</string>

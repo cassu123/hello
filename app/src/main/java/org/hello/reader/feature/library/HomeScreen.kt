@@ -67,6 +67,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import org.hello.reader.BuildConfig
+import org.hello.reader.feature.whatsnew.WhatsNewController
+import org.hello.reader.feature.whatsnew.WhatsNewRepository
+import org.hello.reader.feature.whatsnew.WhatsNewSheet
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -142,6 +150,8 @@ fun HomeScreen(
     switcherViewModel: ServerSwitcherViewModel = viewModel(factory = ServerSwitcherViewModel.Factory),
     onOpenSeries: (String) -> Unit = {},
     onOpenCollection: (String) -> Unit = {},
+    isOpeningBook: Boolean = false,
+    whatsNewController: WhatsNewController? = null,
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val importing by viewModel.importsInProgress.collectAsStateWithLifecycle()
@@ -151,6 +161,27 @@ fun HomeScreen(
     val snackbar = remember { SnackbarHostState() }
     val importLauncher = rememberImportLauncher(viewModel)
     LibrarySnackbarEffects(viewModel, state.refreshError, snackbar)
+
+    val context = LocalContext.current
+    val controller = remember(context, whatsNewController) {
+        whatsNewController ?: WhatsNewController.create(context)
+    }
+    var showWhatsNew by rememberSaveable { mutableStateOf(false) }
+
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, isOpeningBook) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                if (!isOpeningBook && controller.shouldShowAutoSheet()) {
+                    showWhatsNew = true
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(Unit) {
         viewModel.loadHomeShelves()
@@ -499,6 +530,17 @@ fun HomeScreen(
             onSave = viewModel::updateHomeShelves,
             onResetDefault = viewModel::resetHomeShelvesToDefault,
             onDismiss = { showCustomizeShelves = false },
+        )
+    }
+
+    val whatsNewEntry = WhatsNewRepository.getNotesForVersion(BuildConfig.VERSION_CODE).takeIf { showWhatsNew }
+    if (whatsNewEntry != null) {
+        WhatsNewSheet(
+            entry = whatsNewEntry,
+            onDismiss = {
+                controller.onAutoSheetDismissed()
+                showWhatsNew = false
+            },
         )
     }
 }

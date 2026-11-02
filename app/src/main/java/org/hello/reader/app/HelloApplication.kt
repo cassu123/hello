@@ -6,6 +6,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import org.hello.reader.feature.widget.ContinueReadingWidgetUpdater
+import org.hello.reader.feature.widget.DownloadedBooksWidgetUpdater
 
 class HelloApplication : Application(), ImageLoaderFactory {
     val container: AppContainer by lazy { AppContainer(this) }
@@ -17,6 +18,12 @@ class HelloApplication : Application(), ImageLoaderFactory {
             scope = container.applicationScope,
             vaultProvider = { container.vault },
             playbackSessionProvider = { container.playbackSession },
+        )
+        DownloadedBooksWidgetUpdater.initialize(
+            context = this,
+            scope = container.applicationScope,
+            vaultProvider = { container.vault },
+            bookRepositoryProvider = { container.bookRepository },
         )
     }
 

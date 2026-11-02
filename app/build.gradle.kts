@@ -1,3 +1,4 @@
+import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
@@ -8,6 +9,16 @@ plugins {
     alias(libs.plugins.ksp)
 }
 
+// Release signing is read from a properties file kept outside the repository
+// (storeFile, storePassword, keyAlias, keyPassword). Without it, release builds are unsigned.
+val keystorePropertiesFile = (providers.gradleProperty("HELLO_KEYSTORE_PROPERTIES").orNull
+    ?: System.getenv("HELLO_KEYSTORE_PROPERTIES"))
+    ?.let { file(it) }
+    ?.takeIf { it.isFile }
+val keystoreProperties = Properties().apply {
+    keystorePropertiesFile?.inputStream()?.use { load(it) }
+}
+
 android {
     namespace = "org.hello.reader"
     compileSdk = 36
@@ -16,8 +27,8 @@ android {
         applicationId = "song.hello.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.1.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -25,8 +36,22 @@ android {
         }
     }
 
+    signingConfigs {
+        if (keystorePropertiesFile != null) {
+            create("release") {
+                storeFile = file(keystoreProperties.getProperty("storeFile"))
+                storePassword = keystoreProperties.getProperty("storePassword")
+                keyAlias = keystoreProperties.getProperty("keyAlias")
+                keyPassword = keystoreProperties.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (keystorePropertiesFile != null) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

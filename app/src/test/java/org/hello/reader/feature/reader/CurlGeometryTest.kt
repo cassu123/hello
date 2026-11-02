@@ -179,4 +179,52 @@ class CurlGeometryTest {
             CurlGeometry.pickTurningPage(isDualPage = false, isForward = false),
         )
     }
+
+    @Test
+    fun `single page backward rest at negative leaf width produces progress 1 and empty front`() {
+        val result = CurlGeometry.compute(
+            pageSize = pageSize,
+            corner = CurlCorner.BOTTOM_RIGHT,
+            touch = Offset(-pageSize.width, pageSize.height),
+        )
+        assertEquals(1f, result.progress, 0.001f)
+        assertTrue(result.isCurlActive)
+        assertTrue(result.frontPolygon.isEmpty())
+        assertEquals(4, result.flapPolygon.size)
+        assertEquals(4, result.reflectedFlapPolygon.size)
+        // Reflected flap should be in [-pageSize.width, 0]
+        assertEquals(-pageSize.width, result.reflectedFlapPolygon.minOf { it.x }, 0.01f)
+        assertEquals(0f, result.reflectedFlapPolygon.maxOf { it.x }, 0.01f)
+    }
+
+    @Test
+    fun `single page backward completion at positive leaf width produces progress 0 and full front`() {
+        val result = CurlGeometry.compute(
+            pageSize = pageSize,
+            corner = CurlCorner.BOTTOM_RIGHT,
+            touch = Offset(pageSize.width, pageSize.height),
+        )
+        assertEquals(0f, result.progress, 0.001f)
+        assertFalse(result.isCurlActive)
+        assertEquals(4, result.frontPolygon.size)
+        assertTrue(result.flapPolygon.isEmpty())
+        assertTrue(result.reflectedFlapPolygon.isEmpty())
+        assertEquals(0f, result.frontPolygon.minOf { it.x }, 0.01f)
+        assertEquals(pageSize.width, result.frontPolygon.maxOf { it.x }, 0.01f)
+    }
+
+    @Test
+    fun `single page backward halfway drag produces progress 0_5 and bisector at half width`() {
+        val result = CurlGeometry.compute(
+            pageSize = pageSize,
+            corner = CurlCorner.BOTTOM_RIGHT,
+            touch = Offset(0f, pageSize.height),
+        )
+        assertEquals(0.5f, result.progress, 0.001f)
+        assertTrue(result.isCurlActive)
+        assertEquals(200f, result.foldStart.x, 0.01f)
+        assertEquals(200f, result.foldEnd.x, 0.01f)
+        assertEquals(0f, result.frontPolygon.minOf { it.x }, 0.01f)
+        assertEquals(200f, result.frontPolygon.maxOf { it.x }, 0.01f)
+    }
 }

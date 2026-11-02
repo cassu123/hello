@@ -81,6 +81,7 @@ object BookContentLoader {
         book: Book,
         textPath: String? = book.localFilePath,
         audioPath: String? = book.localAudioPath,
+        cacheDir: File? = null,
     ): LoadedBookContent? {
         val standaloneTracks = resolveAudioTracks(audioPath)
         val standaloneAudio = standaloneTracks.firstOrNull()
@@ -94,6 +95,7 @@ object BookContentLoader {
             val extracted = EpubOverlayExtractor.extract(
                 epubFile = epubFile,
                 audioOutputDir = if (standaloneAudio == null) epubFile.parentFile else null,
+                cacheDir = cacheDir,
             )
             if (extracted != null && extracted.sentences.isNotEmpty()) {
                 val items = extracted.sentences.map { seg ->

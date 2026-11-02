@@ -65,6 +65,8 @@ data class ContinueReadingWidgetData(
  */
 object ContinueReadingWidgetUpdater {
 
+    const val DEFAULT_COVER_WIDTH = 160
+    const val DEFAULT_COVER_HEIGHT = 240
     private const val THROTTLE_MS = 3_000L
     private val lastUpdateMs = AtomicLong(0L)
     @Volatile
@@ -234,13 +236,22 @@ object ContinueReadingWidgetUpdater {
         }
     }
 
-    suspend fun loadCoverBitmap(context: Context, book: Book): Bitmap? = withContext(Dispatchers.IO) {
+    suspend fun loadCoverBitmap(
+        context: Context,
+        book: Book,
+        targetWidth: Int = DEFAULT_COVER_WIDTH,
+        targetHeight: Int = DEFAULT_COVER_HEIGHT,
+    ): Bitmap? = withContext(Dispatchers.IO) {
         val coversDir = File(context.filesDir, "covers")
         val extensions = listOf("jpg", "png", "webp", "jpeg")
         val file = extensions.map { File(coversDir, "${book.id}.$it") }.firstOrNull { it.isFile && it.length() > 0L }
         if (file != null) {
-            val decoded = decodeScaledBitmap(file, 160, 240)
-            if (decoded != null) return@withContext decoded
+            val decoded = decodeScaledBitmap(file, DEFAULT_COVER_WIDTH, DEFAULT_COVER_HEIGHT)
+            if (decoded != null) {
+                return@withContext if (targetWidth != DEFAULT_COVER_WIDTH || targetHeight != DEFAULT_COVER_HEIGHT) {
+                    DownloadedBooksWidgetUpdater.scaleBitmapToRgb565(decoded, targetWidth, targetHeight)
+                } else decoded
+            }
         }
 
         val coverUrl = book.coverUrl
@@ -249,8 +260,12 @@ object ContinueReadingWidgetUpdater {
             if (uri?.path != null) {
                 val f = File(uri.path!!)
                 if (f.isFile && f.length() > 0L) {
-                    val decoded = decodeScaledBitmap(f, 160, 240)
-                    if (decoded != null) return@withContext decoded
+                    val decoded = decodeScaledBitmap(f, DEFAULT_COVER_WIDTH, DEFAULT_COVER_HEIGHT)
+                    if (decoded != null) {
+                        return@withContext if (targetWidth != DEFAULT_COVER_WIDTH || targetHeight != DEFAULT_COVER_HEIGHT) {
+                            DownloadedBooksWidgetUpdater.scaleBitmapToRgb565(decoded, targetWidth, targetHeight)
+                        } else decoded
+                    }
                 }
             }
         }
@@ -259,11 +274,11 @@ object ContinueReadingWidgetUpdater {
             return@withContext null
         }
 
-        runCatching {
+        val fetchedBitmap = runCatching {
             val imageLoader = context.imageLoader
             val request = ImageRequest.Builder(context)
                 .data(coverUrl)
-                .size(160, 240)
+                .size(DEFAULT_COVER_WIDTH, DEFAULT_COVER_HEIGHT)
                 .allowHardware(false)
                 .build()
             val result = imageLoader.execute(request)
@@ -281,9 +296,19 @@ object ContinueReadingWidgetUpdater {
                 } else null
             } else null
         }.getOrNull()
+
+        if (fetchedBitmap != null && (targetWidth != DEFAULT_COVER_WIDTH || targetHeight != DEFAULT_COVER_HEIGHT)) {
+            DownloadedBooksWidgetUpdater.scaleBitmapToRgb565(fetchedBitmap, targetWidth, targetHeight)
+        } else {
+            fetchedBitmap
+        }
     }
 
-    private fun decodeScaledBitmap(file: File, targetWidth: Int, targetHeight: Int): Bitmap? {
+    internal fun decodeScaledBitmap(
+        file: File,
+        targetWidth: Int = DEFAULT_COVER_WIDTH,
+        targetHeight: Int = DEFAULT_COVER_HEIGHT,
+    ): Bitmap? {
         return runCatching {
             val boundsOptions = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(file.absolutePath, boundsOptions)

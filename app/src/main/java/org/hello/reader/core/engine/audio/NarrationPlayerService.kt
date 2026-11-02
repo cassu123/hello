@@ -18,6 +18,7 @@ import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionCommands
 import androidx.media3.session.SessionError
 import androidx.media3.session.SessionResult
 import com.google.common.collect.ImmutableList
@@ -28,7 +29,10 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -112,13 +116,7 @@ class NarrationPlayerService : MediaLibraryService() {
                             app?.container?.bookRepository?.observeLibrary()?.first()?.find { it.id == bookId }
                         }
                         if (book != null && MediaLibraryTreeBuilder.isAudioEligible(book)) {
-                            val coverUri = withContext(Dispatchers.IO) {
-                                MediaLibraryTreeBuilder.ensureCoverCached(this@NarrationPlayerService, book.id, book.coverUrl)
-                            }
-                            if (coverUri != null && coverUri.scheme == "content") {
-                                grantUriPermission(browser.packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            val item = MediaLibraryTreeBuilder.buildBookItem(book, coverUri)
+                            val item = resolveBookMediaItem(browser.packageName, book)
                             future.set(LibraryResult.ofItem(item, null))
                         } else {
                             future.set(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
@@ -130,6 +128,41 @@ class NarrationPlayerService : MediaLibraryService() {
                 return future
             }
             return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_BAD_VALUE))
+        }
+
+        private suspend fun resolveBookMediaItem(packageName: String, book: Book): MediaItem {
+            val coverUri = try {
+                withTimeoutOrNull(COVER_RESOLVE_TIMEOUT_MS) {
+                    withContext(Dispatchers.IO) {
+                        MediaLibraryTreeBuilder.ensureCoverCached(this@NarrationPlayerService, book.id, book.coverUrl)
+                    }
+                }
+            } catch (e: java.util.concurrent.CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                null
+            }
+
+            val safeCoverUri = if (coverUri != null && coverUri.scheme == "content") {
+                MediaLibraryTreeBuilder.grantCoverUriPermission(this@NarrationPlayerService, coverUri, MediaLibraryTreeBuilder.ANDROID_AUTO_PACKAGE)
+                val granted = runCatching {
+                    grantUriPermission(packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }.isSuccess
+                if (granted) coverUri else null
+            } else {
+                coverUri
+            }
+
+            return MediaLibraryTreeBuilder.buildBookItem(book, safeCoverUri)
+        }
+
+        private suspend fun resolveBookMediaItems(
+            packageName: String,
+            books: List<Book>,
+        ): List<MediaItem> = coroutineScope {
+            books.map { book ->
+                async { resolveBookMediaItem(packageName, book) }
+            }.awaitAll()
         }
 
         override fun onGetChildren(
@@ -148,22 +181,16 @@ class NarrationPlayerService : MediaLibraryService() {
                     when (parentId) {
                         MediaLibraryTreeBuilder.ROOT_ID -> {
                             val items = MediaLibraryTreeBuilder.buildCategoryItems(this@NarrationPlayerService)
-                            future.set(LibraryResult.ofItemList(items, params))
+                            val paged = MediaLibraryTreeBuilder.paginate(items, page, pageSize)
+                            future.set(LibraryResult.ofItemList(paged, params))
                         }
                         MediaLibraryTreeBuilder.CATEGORY_CONTINUE_LISTENING -> {
                             val books = withContext(Dispatchers.IO) {
                                 container?.bookRepository?.observeContinueReading()?.first().orEmpty()
                             }
                             val audioBooks = MediaLibraryTreeBuilder.filterAudioBooks(books)
-                            val items = audioBooks.map { b ->
-                                val coverUri = withContext(Dispatchers.IO) {
-                                    MediaLibraryTreeBuilder.ensureCoverCached(this@NarrationPlayerService, b.id, b.coverUrl)
-                                }
-                                if (coverUri != null && coverUri.scheme == "content") {
-                                    grantUriPermission(browser.packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                MediaLibraryTreeBuilder.buildBookItem(b, coverUri)
-                            }
+                            val pagedBooks = MediaLibraryTreeBuilder.paginate(audioBooks, page, pageSize)
+                            val items = resolveBookMediaItems(browser.packageName, pagedBooks)
                             future.set(LibraryResult.ofItemList(items, params))
                         }
                         MediaLibraryTreeBuilder.CATEGORY_DOWNLOADED -> {
@@ -171,15 +198,8 @@ class NarrationPlayerService : MediaLibraryService() {
                                 container?.bookRepository?.observeDownloadedBooks()?.first().orEmpty()
                             }
                             val audioBooks = MediaLibraryTreeBuilder.filterAudioBooks(books)
-                            val items = audioBooks.map { b ->
-                                val coverUri = withContext(Dispatchers.IO) {
-                                    MediaLibraryTreeBuilder.ensureCoverCached(this@NarrationPlayerService, b.id, b.coverUrl)
-                                }
-                                if (coverUri != null && coverUri.scheme == "content") {
-                                    grantUriPermission(browser.packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                MediaLibraryTreeBuilder.buildBookItem(b, coverUri)
-                            }
+                            val pagedBooks = MediaLibraryTreeBuilder.paginate(audioBooks, page, pageSize)
+                            val items = resolveBookMediaItems(browser.packageName, pagedBooks)
                             future.set(LibraryResult.ofItemList(items, params))
                         }
                         MediaLibraryTreeBuilder.CATEGORY_RECENT -> {
@@ -188,15 +208,8 @@ class NarrationPlayerService : MediaLibraryService() {
                             }
                             val audioBooks = MediaLibraryTreeBuilder.filterAudioBooks(books)
                                 .take(MediaLibraryTreeBuilder.MAX_RECENT_ITEMS)
-                            val items = audioBooks.map { b ->
-                                val coverUri = withContext(Dispatchers.IO) {
-                                    MediaLibraryTreeBuilder.ensureCoverCached(this@NarrationPlayerService, b.id, b.coverUrl)
-                                }
-                                if (coverUri != null && coverUri.scheme == "content") {
-                                    grantUriPermission(browser.packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                }
-                                MediaLibraryTreeBuilder.buildBookItem(b, coverUri)
-                            }
+                            val pagedBooks = MediaLibraryTreeBuilder.paginate(audioBooks, page, pageSize)
+                            val items = resolveBookMediaItems(browser.packageName, pagedBooks)
                             future.set(LibraryResult.ofItemList(items, params))
                         }
                         else -> {
@@ -214,12 +227,7 @@ class NarrationPlayerService : MediaLibraryService() {
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
-            val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
-                .add(COMMAND_REWIND_30)
-                .add(COMMAND_FORWARD_30)
-                .add(COMMAND_PREV_CHAPTER)
-                .add(COMMAND_NEXT_CHAPTER)
-                .build()
+            val sessionCommands = buildSessionCommands()
 
             val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS)
@@ -508,6 +516,8 @@ class NarrationPlayerService : MediaLibraryService() {
     }
 
     companion object {
+        const val COVER_RESOLVE_TIMEOUT_MS = 2000L
+
         const val ACTION_REWIND_30 = "org.hello.reader.action.REWIND_30"
         const val ACTION_FORWARD_30 = "org.hello.reader.action.FORWARD_30"
         const val ACTION_PREV_CHAPTER = "org.hello.reader.action.PREV_CHAPTER"
@@ -517,5 +527,13 @@ class NarrationPlayerService : MediaLibraryService() {
         val COMMAND_FORWARD_30 = SessionCommand(ACTION_FORWARD_30, android.os.Bundle.EMPTY)
         val COMMAND_PREV_CHAPTER = SessionCommand(ACTION_PREV_CHAPTER, android.os.Bundle.EMPTY)
         val COMMAND_NEXT_CHAPTER = SessionCommand(ACTION_NEXT_CHAPTER, android.os.Bundle.EMPTY)
+
+        fun buildSessionCommands(): SessionCommands =
+            MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()
+                .add(COMMAND_REWIND_30)
+                .add(COMMAND_FORWARD_30)
+                .add(COMMAND_PREV_CHAPTER)
+                .add(COMMAND_NEXT_CHAPTER)
+                .build()
     }
 }

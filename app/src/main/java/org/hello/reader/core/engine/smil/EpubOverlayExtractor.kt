@@ -2,6 +2,8 @@ package org.hello.reader.core.engine.smil
 
 import java.io.File
 import java.util.zip.ZipFile
+import org.hello.reader.core.engine.BookContentCache
+import org.hello.reader.core.util.ReaderPerfTracker
 
 /**
  * A block element (p, h1, h2, h3, blockquote) extracted from XHTML.
@@ -94,9 +96,22 @@ object EpubOverlayExtractor {
     private val htmlTagRegex = Regex("""<[^>]+>""")
     private val whitespaceRegex = Regex("""\s+""")
 
-    fun extract(epubFile: File, audioOutputDir: File? = null): ExtractedEpubContent? {
+    fun extract(
+        epubFile: File,
+        audioOutputDir: File? = null,
+        cacheDir: File? = null,
+    ): ExtractedEpubContent? {
         if (!epubFile.isFile) return null
-        return runCatching {
+        val startTime = System.currentTimeMillis()
+        if (cacheDir != null) {
+            val cached = BookContentCache.load(cacheDir, epubFile, audioOutputDir)
+            if (cached != null) {
+                val durationMs = System.currentTimeMillis() - startTime
+                ReaderPerfTracker.logContentLoad(durationMs, hit = true)
+                return cached
+            }
+        }
+        val extracted = runCatching {
             ZipFile(epubFile).use { zip ->
                 val entriesByName = zip.entries().asSequence()
                     .filterNot { it.isDirectory }
@@ -331,6 +346,15 @@ object EpubOverlayExtractor {
                 }
             }
         }.getOrNull()
+
+        val durationMs = System.currentTimeMillis() - startTime
+        ReaderPerfTracker.logContentLoad(durationMs, hit = false)
+
+        if (extracted != null && cacheDir != null) {
+            BookContentCache.saveAsync(cacheDir, epubFile, extracted, audioOutputDir)
+        }
+
+        return extracted
     }
 
     /** The OPF's spine (resolved entry paths, in reading order) and where its navigation documents are. */

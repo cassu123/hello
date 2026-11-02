@@ -123,4 +123,93 @@ class PageCurlStateTest {
         assertFalse(state.shouldCompleteTurn(progress = 0.45f, velocityX = -50f))
         assertTrue(state.shouldCompleteTurn(progress = 0.20f, velocityX = 750f))
     }
+
+    @Test
+    fun `single page backward drag selects right corner and negative leafWidth initialX with 2x delta`() {
+        val singleLeafWidth = 600f
+        val state = PageCurlState(spreadCount = 5, isDualPage = false)
+
+        // Bottom half swipe right
+        val startedBottom = state.onDragStarted(
+            downPos = Offset(200f, 800f),
+            dragDelta = Offset(15f, 0f),
+            currentSpreadIndex = 2,
+            totalHeight = totalHeight,
+            leafWidth = singleLeafWidth,
+        )
+        assertTrue(startedBottom)
+        assertTrue(state.isCurling)
+        assertFalse(state.isForward)
+        assertEquals(CurlCorner.BOTTOM_RIGHT, state.activeCorner)
+        assertEquals(1, state.pendingTargetSpread)
+        // Starts at -leafWidth + deltaX * 2 = -600 + 30 = -570
+        assertEquals(-singleLeafWidth + 30f, state.touchPos.x, 0.01f)
+        assertEquals(totalHeight, state.touchPos.y, 0.01f)
+
+        // Top half swipe right
+        val stateTop = PageCurlState(spreadCount = 5, isDualPage = false)
+        val startedTop = stateTop.onDragStarted(
+            downPos = Offset(200f, 200f),
+            dragDelta = Offset(10f, 5f),
+            currentSpreadIndex = 2,
+            totalHeight = totalHeight,
+            leafWidth = singleLeafWidth,
+        )
+        assertTrue(startedTop)
+        assertEquals(CurlCorner.TOP_RIGHT, stateTop.activeCorner)
+        assertEquals(-singleLeafWidth + 20f, stateTop.touchPos.x, 0.01f)
+        assertEquals(5f, stateTop.touchPos.y, 0.01f)
+    }
+
+    @Test
+    fun `single page onDragDelta scales horizontal delta by 2x and respects bounds`() {
+        val singleLeafWidth = 500f
+        val state = PageCurlState(spreadCount = 3, isDualPage = false)
+        state.onDragStarted(
+            downPos = Offset(100f, 800f),
+            dragDelta = Offset(10f, 0f),
+            currentSpreadIndex = 1,
+            totalHeight = totalHeight,
+            leafWidth = singleLeafWidth,
+        )
+        // Started at -500 + 20 = -480
+        assertEquals(-480f, state.touchPos.x, 0.01f)
+
+        // Delta of +50f moves touchPos by +100f
+        state.onDragDelta(Offset(50f, 0f), singleLeafWidth, totalHeight)
+        assertEquals(-380f, state.touchPos.x, 0.01f)
+
+        // Delta of +300f moves touchPos by +600f -> +220f
+        state.onDragDelta(Offset(300f, 0f), singleLeafWidth, totalHeight)
+        assertEquals(220f, state.touchPos.x, 0.01f)
+
+        // Overdrag beyond maxX (+leafWidth * 1.1 = 550f) clamps at 550f
+        state.onDragDelta(Offset(400f, 0f), singleLeafWidth, totalHeight)
+        assertEquals(550f, state.touchPos.x, 0.01f)
+
+        // Drag backward beyond minX (-leafWidth * 1.1 = -550f) clamps at -550f
+        state.onDragDelta(Offset(-1000f, 0f), singleLeafWidth, totalHeight)
+        assertEquals(-550f, state.touchPos.x, 0.01f)
+    }
+
+    @Test
+    fun `shouldCompleteTurn in single page backward evaluates 1 minus progress`() {
+        val state = PageCurlState(spreadCount = 3, isDualPage = false)
+        state.isForward = false
+
+        // For single-page backward, progress decreases from 1 (rest) to 0 (done).
+        // turnAmount = 1 - progress.
+        // progress = 0.55 -> turnAmount = 0.45 >= 0.40 -> completes if velocity >= 0
+        assertTrue(state.shouldCompleteTurn(progress = 0.55f, velocityX = 10f))
+        // progress = 0.55 with negative release velocity cancels
+        assertFalse(state.shouldCompleteTurn(progress = 0.55f, velocityX = -10f))
+
+        // progress = 0.75 -> turnAmount = 0.25 < 0.40 -> cancels without fling
+        assertFalse(state.shouldCompleteTurn(progress = 0.75f, velocityX = 100f))
+        // progress = 0.75 with rightward fling velocity (> 600f) -> completes
+        assertTrue(state.shouldCompleteTurn(progress = 0.75f, velocityX = 700f))
+
+        // progress = 0.10 -> turnAmount = 0.90 >= 0.40 -> completes with 0 velocity
+        assertTrue(state.shouldCompleteTurn(progress = 0.10f, velocityX = 0f))
+    }
 }

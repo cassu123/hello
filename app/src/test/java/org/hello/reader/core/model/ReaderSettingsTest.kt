@@ -382,6 +382,46 @@ class ReaderSettingsTest {
     }
 
     @Test
+    fun `keepScreenOn defaults to false and round-trips through preferences`() = runBlocking {
+        val defaultSettings = ReaderSettings()
+        assertFalse(defaultSettings.keepScreenOn)
+
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val repo = ReaderPreferencesRepository(
+                PreferenceDataStoreFactory.create(scope = scope) { tmp.newFile("keep_screen_on_test.preferences_pb").also { it.delete() } },
+            )
+            // JSON without the field decodes to default false
+            val jsonEmpty = """{}"""
+            val decodedEmpty = repo.decodeSettings(jsonEmpty)
+            assertFalse(decodedEmpty.keepScreenOn)
+
+            val jsonTrue = """{"keepScreenOn":true}"""
+            val decodedTrue = repo.decodeSettings(jsonTrue)
+            assertTrue(decodedTrue.keepScreenOn)
+
+            val jsonFalse = """{"keepScreenOn":false}"""
+            val decodedFalse = repo.decodeSettings(jsonFalse)
+            assertFalse(decodedFalse.keepScreenOn)
+
+            // Round-trip update through repository
+            repo.updateSettings { it.copy(keepScreenOn = true) }
+            val saved = repo.settings.first()
+            assertTrue(saved.keepScreenOn)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `applyProfile preserves device preference keepScreenOn`() {
+        val settings = ReaderSettings(keepScreenOn = true)
+        val profile = DefaultReadingProfiles.first()
+        val applied = settings.applyProfile(profile)
+        assertTrue(applied.keepScreenOn)
+    }
+
+    @Test
     fun `brightness settings default to follow system and round-trip through preferences`() = runBlocking {
         val defaultSettings = ReaderSettings()
         assertTrue(defaultSettings.brightnessFollowSystem)

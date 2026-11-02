@@ -3,6 +3,7 @@ package org.hello.reader.feature.reader
 import android.content.Context
 import android.os.Build
 import android.provider.Settings
+import org.hello.reader.BuildConfig
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -59,7 +60,9 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFontFamilyResolver
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
@@ -75,6 +78,7 @@ import org.hello.reader.core.model.ReadingLayoutMode
 import org.hello.reader.core.model.TwoPageViewMode
 import org.hello.reader.core.util.DeviceProfile
 import org.hello.reader.core.util.HardwareKeyDispatcher
+import org.hello.reader.core.util.ReaderPerfTracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -137,6 +141,9 @@ fun ReaderCanvas(
     onSpreadGutterChanged: (Dp?) -> Unit = {},
     isFollowingNarration: Boolean = true,
     onFollowingNarrationChanged: (Boolean) -> Unit = {},
+    narrationProgress: () -> Float = { 0f },
+    fontFamilyName: String? = null,
+    customFontUri: String? = null,
 ) {
     val currentOnSpreadGutter by rememberUpdatedState(onSpreadGutterChanged)
     if (layoutMode != ReadingLayoutMode.PAGED) {
@@ -152,7 +159,8 @@ fun ReaderCanvas(
             sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
             decorations, gestures, scrollRequests, onVisibleElementChanged, onPageChanged, pageTurnAnimation, eInkOptimized, twoPageViewMode, backgroundColor, modifier,
             resumedElementId, onClearResumeHighlight, onActiveElementVisible, currentOnSpreadGutter,
-            isFollowingNarration, onFollowingNarrationChanged,
+            isFollowingNarration, onFollowingNarrationChanged, narrationProgress,
+            fontFamilyName, customFontUri,
         )
     }
 }
@@ -183,6 +191,12 @@ private fun ContinuousCanvas(
     val indexById = remember(sentences) { sentences.withIndex().associate { it.value.elementId to it.index } }
     val currentOnVisible by rememberUpdatedState(onVisibleElementChanged)
     var initialAnchorScrolled by remember(sentences) { mutableStateOf(false) }
+
+    LaunchedEffect(sentences) {
+        if (sentences.isNotEmpty()) {
+            ReaderPerfTracker.logFirstPagesReady()
+        }
+    }
 
     LaunchedEffect(listState) {
         listState.interactionSource.interactions.collect { interaction ->
@@ -328,6 +342,9 @@ private fun PagedCanvas(
     onSpreadGutterChanged: (Dp?) -> Unit,
     isFollowingNarration: Boolean,
     onFollowingNarrationChanged: (Boolean) -> Unit,
+    narrationProgress: () -> Float,
+    fontFamilyName: String? = null,
+    customFontUri: String? = null,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -335,8 +352,10 @@ private fun PagedCanvas(
         effectivePageTurnAnimation(context, pageTurnAnimation, eInkOptimized)
     }
     val foldable = rememberFoldableLayoutInfo()
-    val measurer = rememberTextMeasurer(cacheSize = 0)
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
+    val fontFamilyResolver = LocalFontFamilyResolver.current
+    val cacheDir = remember(context) { context.cacheDir.resolve("reader-cache") }
     val topPaddingPx = with(density) { PageTopPadding.toPx() }
     val bottomPaddingPx = with(density) { PageBottomPadding.toPx() }
     val blockPaddingPx = with(density) { BlockHorizontalPadding.toPx() }
@@ -372,9 +391,83 @@ private fun PagedCanvas(
         }
 
         // Paginating a whole book can take a while; measure off the main thread.
-        val pages by produceState<List<ReaderPage>?>(null, sentences, style, textWidthPx, pageHeightPx, paragraphSpacingPx) {
-            value = withContext(Dispatchers.Default) {
-                paginate(measurer, sentences, style, textWidthPx, pageHeightPx, paragraphSpacingPx)
+        val pages by produceState<List<ReaderPage>?>(
+            initialValue = null,
+            sentences, style, textWidthPx, pageHeightPx, paragraphSpacingPx,
+            fontFamilyName, customFontUri, density.density, density.fontScale,
+        ) {
+            if (pageHeightPx <= 0f || textWidthPx <= 0 || sentences.isEmpty()) {
+                value = emptyList()
+                return@produceState
+            }
+
+            val startTime = System.currentTimeMillis()
+            val contentFingerprint = withContext(Dispatchers.Default) {
+                ReaderPaginationCache.computeContentFingerprint(sentences)
+            }
+
+            val cacheParams = PaginationCacheParams(
+                contentFingerprint = contentFingerprint,
+                sentenceCount = sentences.size,
+                textWidthPx = textWidthPx,
+                pageHeightPx = pageHeightPx,
+                paragraphSpacingPx = paragraphSpacingPx,
+                density = density.density,
+                fontScale = density.fontScale,
+                fontFamilyName = fontFamilyName ?: style.fontFamily?.toString() ?: "default",
+                customFontUri = customFontUri ?: "",
+                fontSizeSp = style.fontSize.value,
+                lineHeightSp = style.lineHeight.value,
+                letterSpacingEm = style.letterSpacing.value,
+                fontWeight = style.fontWeight?.weight ?: 400,
+                textAlign = style.textAlign?.toString() ?: "Start",
+                hyphens = style.hyphens?.toString() ?: "None",
+                lineBreak = style.lineBreak?.toString() ?: "Simple",
+                appVersionCode = BuildConfig.VERSION_CODE.toLong(),
+                buildFingerprint = Build.FINGERPRINT,
+            )
+            val key = ReaderPaginationCache.computeKey(cacheParams)
+
+            // 1. Try reading from pagination disk cache
+            val cached = withContext(Dispatchers.IO) {
+                ReaderPaginationCache.load(cacheDir, key, sentences)
+            }
+
+            if (cached != null) {
+                val durationMs = System.currentTimeMillis() - startTime
+                ReaderPerfTracker.logPagination(durationMs, hit = true)
+                value = cached
+                ReaderPerfTracker.logFirstPagesReady()
+                return@produceState
+            }
+
+            // 2. Cache miss: parallel sentence measurement using paginateParallel
+            val computedPages = withContext(Dispatchers.Default) {
+                ReaderPaginator.paginateParallel(
+                    sentences = sentences,
+                    pageHeightPx = pageHeightPx,
+                    paragraphSpacingPx = paragraphSpacingPx,
+                ) { chunk ->
+                    val workerMeasurer = TextMeasurer(
+                        fontFamilyResolver,
+                        density,
+                        layoutDirection,
+                        0,
+                    )
+                    chunk.map { sentence ->
+                        measureSentence(workerMeasurer, sentence, style, textWidthPx)
+                    }
+                }
+            }
+
+            val durationMs = System.currentTimeMillis() - startTime
+            ReaderPerfTracker.logPagination(durationMs, hit = false)
+            value = computedPages
+            ReaderPerfTracker.logFirstPagesReady()
+
+            // 3. Background cache write: never blocks first render
+            if (computedPages.isNotEmpty()) {
+                ReaderPaginationCache.saveAsync(cacheDir, key, computedPages, sentences)
             }
         }
         val current = pages
@@ -437,11 +530,16 @@ private fun PagedCanvas(
             }
         }
 
-        val isActiveVisible by remember(activeElementId, current, isDualPage, effectiveAnimation) {
+        val currentActiveElementId by rememberUpdatedState(activeElementId)
+        val currentIsFollowing by rememberUpdatedState(isFollowingNarration)
+        val currentNarrationProgress by rememberUpdatedState(narrationProgress)
+
+        val isActiveVisible by remember(current, isDualPage, effectiveAnimation) {
             derivedStateOf {
-                if (activeElementId == null) true
+                val elementId = currentActiveElementId
+                if (elementId == null) true
                 else {
-                    val targetPage = ReaderPaginator.pageOf(current, activeElementId)
+                    val targetPage = ReaderPaginator.pageForNarration(current, elementId, currentNarrationProgress())
                     if (targetPage == null) true
                     else {
                         val targetSpread = if (isDualPage) targetPage / 2 else targetPage
@@ -457,8 +555,6 @@ private fun PagedCanvas(
 
         // The curl flipper draws turns itself, so the pager does not report them as scrolling.
         var isCurling by remember(effectiveAnimation) { mutableStateOf(false) }
-        val currentActiveElementId by rememberUpdatedState(activeElementId)
-        val currentIsFollowing by rememberUpdatedState(isFollowingNarration)
         LaunchedEffect(current, isDualPage, effectiveAnimation) {
             // Resume following only when the spread on screen and narration's spread come together
             // (narration reaches this spread, or the reader turns to narration's). A curl does not
@@ -467,7 +563,7 @@ private fun PagedCanvas(
             snapshotFlow {
                 val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                 val inProgress = if (effectiveAnimation == PageTurnAnimation.CURL) isCurling else (pagerState.isScrollInProgress || isCurling)
-                val targetPage = ReaderPaginator.pageOf(current, currentActiveElementId)
+                val targetPage = ReaderPaginator.pageForNarration(current, currentActiveElementId, currentNarrationProgress())
                 Triple(spread, inProgress, targetPage?.let { if (isDualPage) it / 2 else it })
             }
                 .distinctUntilChanged()
@@ -536,28 +632,40 @@ private fun PagedCanvas(
             }
         }
 
-        LaunchedEffect(activeElementId, current, effectiveAnimation, isDualPage, isFollowingNarration) {
-            if (!isFollowingNarration) return@LaunchedEffect
-            val targetPage = ReaderPaginator.pageOf(current, activeElementId) ?: return@LaunchedEffect
-            val targetSpread = if (isDualPage) targetPage / 2 else targetPage
-            val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
-            if (targetSpread != spread) {
-                if (effectiveAnimation == PageTurnAnimation.CURL) {
-                    if (isCurling) {
-                        snapshotFlow { isCurling }.first { !it }
-                    }
+        LaunchedEffect(current, effectiveAnimation, isDualPage) {
+            snapshotFlow {
+                val elementId = currentActiveElementId
+                val following = currentIsFollowing
+                if (!following || elementId == null) {
+                    null
                 } else {
-                    if (pagerState.isScrollInProgress) {
-                        snapshotFlow { pagerState.isScrollInProgress }
-                            .first { !it }
-                    }
-                }
-                if (!isFollowingNarration) return@LaunchedEffect
-                val currentSpreadNow = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
-                if (targetSpread != currentSpreadNow) {
-                    goToSpread(targetSpread, effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER)
+                    val targetPage = ReaderPaginator.pageForNarration(current, elementId, currentNarrationProgress())
+                    targetPage?.let { if (isDualPage) it / 2 else it }
                 }
             }
+                .distinctUntilChanged()
+                .collect { targetSpread ->
+                    if (targetSpread == null) return@collect
+                    if (!currentIsFollowing) return@collect
+                    val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
+                    if (targetSpread != spread) {
+                        if (effectiveAnimation == PageTurnAnimation.CURL) {
+                            if (isCurling) {
+                                snapshotFlow { isCurling }.first { !it }
+                            }
+                        } else {
+                            if (pagerState.isScrollInProgress) {
+                                snapshotFlow { pagerState.isScrollInProgress }
+                                    .first { !it }
+                            }
+                        }
+                        if (!currentIsFollowing) return@collect
+                        val currentSpreadNow = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
+                        if (targetSpread != currentSpreadNow) {
+                            goToSpread(targetSpread, effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER)
+                        }
+                    }
+                }
         }
 
         LaunchedEffect(scrollRequests, current, effectiveAnimation, isDualPage, spreadCount) {
@@ -1067,37 +1175,28 @@ internal fun pageTurnZone(x: Float, width: Float): Int = when {
     else -> 0
 }
 
-private fun paginate(
+private fun measureSentence(
     measurer: TextMeasurer,
-    sentences: List<ReaderSentenceItem>,
+    sentence: ReaderSentenceItem,
     style: TextStyle,
     textWidthPx: Int,
-    pageHeightPx: Float,
-    paragraphSpacingPx: Float,
-): List<ReaderPage> {
-    if (pageHeightPx <= 0f) return emptyList()
-    return ReaderPaginator.paginate(sentences, pageHeightPx, paragraphSpacingPx) { sentence ->
-        val isHeading = sentence.isChapterStart && (
-            (sentence.chapterTitle != null && sentence.text.trim().equals(sentence.chapterTitle.trim(), ignoreCase = true)) ||
-            isChapterHeadingText(sentence.text)
+): List<MeasuredLine> {
+    if (sentence.text.isBlank()) return emptyList()
+    val lineStyle = effectiveReaderTextStyle(sentence, style)
+    val layout = measurer.measure(
+        text = AnnotatedString(sentence.text),
+        style = lineStyle,
+        constraints = Constraints(maxWidth = textWidthPx),
+    )
+    return (0 until layout.lineCount).map { line ->
+        val start = layout.getLineStart(line)
+        val end = layout.getLineEnd(line)
+        MeasuredLine(
+            start = start,
+            end = end,
+            height = layout.getLineBottom(line) - layout.getLineTop(line),
+            endsMidWord = isMidWordBreak(sentence.text, end),
         )
-        val lineStyle = if (isHeading) {
-            style.copy(fontWeight = FontWeight.Bold, fontSize = style.fontSize * 1.15f)
-        } else {
-            style
-        }
-        val layout = measurer.measure(
-            text = AnnotatedString(sentence.text),
-            style = lineStyle,
-            constraints = Constraints(maxWidth = textWidthPx),
-        )
-        (0 until layout.lineCount).map { line ->
-            MeasuredLine(
-                start = layout.getLineStart(line),
-                end = layout.getLineEnd(line),
-                height = layout.getLineBottom(line) - layout.getLineTop(line),
-            )
-        }
     }
 }
 

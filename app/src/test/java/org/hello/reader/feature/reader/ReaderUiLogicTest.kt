@@ -152,4 +152,141 @@ class ReaderUiLogicTest {
         org.junit.Assert.assertTrue(shouldAllowHorizontalPageTurnDrag(hasActiveSelection = false))
         org.junit.Assert.assertFalse(shouldAllowHorizontalPageTurnDrag(hasActiveSelection = true))
     }
+
+    @Test
+    fun `auto hide chrome allowed when controls visible, audio playing in synced mode, and no blockers`() {
+        assertEquals(5_000L, AUTO_HIDE_CHROME_DELAY_MS)
+        org.junit.Assert.assertTrue(
+            shouldAutoHideChrome(
+                chromeVisible = true,
+                isAudioPlaying = true,
+                isAudioOnly = false,
+                isReadaloudSynced = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when controls already hidden`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = false,
+                isAudioPlaying = true,
+                isAudioOnly = false,
+                isReadaloudSynced = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when audio is paused`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true,
+                isAudioPlaying = false,
+                isAudioOnly = false,
+                isReadaloudSynced = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked in audio only view`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true,
+                isAudioPlaying = true,
+                isAudioOnly = true,
+                isReadaloudSynced = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when mode is not readaloud synced`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true,
+                isAudioPlaying = true,
+                isAudioOnly = false,
+                isReadaloudSynced = false,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when sheets or dialogs are open`() {
+        // Settings sheet
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                showSettingsSheet = true,
+            ),
+        )
+        // Notebook / TOC sheet
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                showNotebook = true,
+            ),
+        )
+        // Search sheet
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                showSearchSheet = true,
+            ),
+        )
+        // Download format sheet
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                showDownloadFormatSheet = true,
+            ),
+        )
+        // Sync conflict dialog
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                hasActiveConflict = true,
+            ),
+        )
+        // Dictionary sheet
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                hasDictionary = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when text selection is active`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                hasTextSelection = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when control menu is open or scrubber is dragging`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                isMenuOrDragActive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun `auto hide chrome blocked when touch exploration accessibility is enabled`() {
+        org.junit.Assert.assertFalse(
+            shouldAutoHideChrome(
+                chromeVisible = true, isAudioPlaying = true, isAudioOnly = false, isReadaloudSynced = true,
+                isTouchExplorationEnabled = true,
+            ),
+        )
+    }
 }

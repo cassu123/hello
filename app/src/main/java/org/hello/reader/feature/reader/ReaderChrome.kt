@@ -50,6 +50,7 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import org.hello.reader.core.model.Book
 import androidx.compose.runtime.mutableStateOf
@@ -223,7 +224,16 @@ internal fun ReaderToolbar(
     onListen: (() -> Unit)?,
     modifier: Modifier = Modifier,
     onToggleAudioOnlyView: (() -> Unit)? = null,
+    onControlActiveChanged: ((Boolean) -> Unit)? = null,
 ) {
+    var isScrubbing by remember { mutableStateOf(false) }
+    var isSpeedOpen by remember { mutableStateOf(false) }
+    var isSleepOpen by remember { mutableStateOf(false) }
+    val isAnyActive = isScrubbing || isSpeedOpen || isSleepOpen
+    LaunchedEffect(isAnyActive) {
+        onControlActiveChanged?.invoke(isAnyActive)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(20.dp),
@@ -235,7 +245,7 @@ internal fun ReaderToolbar(
     ) {
         Column(Modifier.padding(start = Spacing.M, end = Spacing.M, top = Spacing.S, bottom = Spacing.XS)) {
             if (audio != null) {
-                AudioScrubber(audio)
+                AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
             } else {
                 ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
             }
@@ -255,7 +265,7 @@ internal fun ReaderToolbar(
                         .padding(top = Spacing.XXS),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    SpeedPill(audio)
+                    SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
                     Spacer(Modifier.weight(1f))
                     SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                     Spacer(Modifier.width(Spacing.XS))
@@ -268,7 +278,7 @@ internal fun ReaderToolbar(
                             Icon(Icons.Outlined.Headphones, contentDescription = stringResource(R.string.switch_to_audio_player))
                         }
                     } else {
-                        SleepButton(audio)
+                        SleepButton(audio, onOpenChanged = { isSleepOpen = it })
                     }
                 }
                 onListen != null -> Row(
@@ -304,7 +314,15 @@ internal fun ReaderMiniPlayerCard(
     onOpenAudioOnlyView: () -> Unit,
     modifier: Modifier = Modifier,
     isEInk: Boolean = false,
+    onControlActiveChanged: ((Boolean) -> Unit)? = null,
 ) {
+    var isScrubbing by remember { mutableStateOf(false) }
+    var isSpeedOpen by remember { mutableStateOf(false) }
+    val isAnyActive = isScrubbing || isSpeedOpen
+    LaunchedEffect(isAnyActive) {
+        onControlActiveChanged?.invoke(isAnyActive)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         shape = RoundedCornerShape(20.dp),
@@ -363,7 +381,7 @@ internal fun ReaderMiniPlayerCard(
             }
 
             Box(Modifier.padding(top = 2.dp)) {
-                AudioScrubber(audio)
+                AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
             }
 
             Row(
@@ -372,7 +390,7 @@ internal fun ReaderMiniPlayerCard(
                     .padding(top = Spacing.XXS),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                SpeedPill(audio)
+                SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
                 Spacer(Modifier.weight(1f))
                 SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                 Spacer(Modifier.width(Spacing.XS))
@@ -401,7 +419,16 @@ internal fun TabletopAudioControls(
     modifier: Modifier = Modifier,
     onListen: (() -> Unit)? = null,
     onToggleAudioOnlyView: (() -> Unit)? = null,
+    onControlActiveChanged: ((Boolean) -> Unit)? = null,
 ) {
+    var isScrubbing by remember { mutableStateOf(false) }
+    var isSpeedOpen by remember { mutableStateOf(false) }
+    var isSleepOpen by remember { mutableStateOf(false) }
+    val isAnyActive = isScrubbing || isSpeedOpen || isSleepOpen
+    LaunchedEffect(isAnyActive) {
+        onControlActiveChanged?.invoke(isAnyActive)
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = modifier.fillMaxSize(),
@@ -440,7 +467,7 @@ internal fun TabletopAudioControls(
                     .widthIn(max = 560.dp),
             ) {
                 if (audio != null) {
-                    AudioScrubber(audio)
+                    AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
                 } else {
                     ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
                 }
@@ -461,7 +488,7 @@ internal fun TabletopAudioControls(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    SpeedPill(audio)
+                    SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
                     SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                     PlayPauseButton(audio.isPlaying, audio.onTogglePlayPause, size = 64.dp, corner = 22.dp)
                     SkipButton(audio.skipForwardSeconds, forward = true, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
@@ -470,7 +497,7 @@ internal fun TabletopAudioControls(
                             Icon(Icons.Outlined.Headphones, contentDescription = stringResource(R.string.switch_to_audio_player))
                         }
                     } else {
-                        SleepButton(audio)
+                        SleepButton(audio, onOpenChanged = { isSleepOpen = it })
                     }
                 }
             } else if (onListen != null) {
@@ -819,16 +846,23 @@ private fun ChapterButton(forward: Boolean, onClick: () -> Unit) {
 
 /** Seeks on release, so dragging doesn't fire a seek per frame. */
 @Composable
-private fun AudioScrubber(audio: AudioControls) {
+private fun AudioScrubber(
+    audio: AudioControls,
+    onDraggingChanged: ((Boolean) -> Unit)? = null,
+) {
     val maxMs = audio.durationMs.coerceAtLeast(1L)
     var dragging by remember { mutableStateOf<Float?>(null) }
     val description = stringResource(R.string.playback_position)
     Slider(
         value = dragging ?: audio.positionMs.coerceIn(0L, maxMs).toFloat(),
-        onValueChange = { dragging = it },
+        onValueChange = {
+            if (dragging == null) onDraggingChanged?.invoke(true)
+            dragging = it
+        },
         onValueChangeFinished = {
             dragging?.let { audio.onSeekTo(it.toLong()) }
             dragging = null
+            onDraggingChanged?.invoke(false)
         },
         valueRange = 0f..maxMs.toFloat(),
         colors = SliderDefaults.colors(inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant),
@@ -917,18 +951,27 @@ internal fun formatSpeed(speed: Float): String =
     LibraryFormatters.speed(speed, trimTrailingZeros = true)
 
 @Composable
-private fun SpeedPill(audio: AudioControls, modifier: Modifier = Modifier, tile: Boolean = false) {
+private fun SpeedPill(
+    audio: AudioControls,
+    modifier: Modifier = Modifier,
+    tile: Boolean = false,
+    onOpenChanged: ((Boolean) -> Unit)? = null,
+) {
     var open by remember { mutableStateOf(false) }
+    fun updateOpen(value: Boolean) {
+        open = value
+        onOpenChanged?.invoke(value)
+    }
     Box(modifier) {
         ControlChip(
             tile = tile,
-            onClick = { open = true },
+            onClick = { updateOpen(true) },
             description = stringResource(R.string.playback_speed_description, formatSpeed(audio.speed)),
         ) {
             Text(formatSpeed(audio.speed), style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold))
             if (tile) Text(stringResource(R.string.speed), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = open, onDismissRequest = { updateOpen(false) }) {
             DropdownMenuItem(
                 text = { Text(stringResource(R.string.speed_slower)) },
                 onClick = { audio.onSpeedChange(audio.speed - ReaderStateMachine.SPEED_STEP) },
@@ -948,7 +991,7 @@ private fun SpeedPill(audio: AudioControls, modifier: Modifier = Modifier, tile:
                     },
                     onClick = {
                         audio.onSpeedChange(preset)
-                        open = false
+                        updateOpen(false)
                     },
                 )
             }
@@ -959,13 +1002,22 @@ private fun SpeedPill(audio: AudioControls, modifier: Modifier = Modifier, tile:
 internal val SleepPresetsMinutes = listOf(15, 30, 60)
 
 @Composable
-private fun SleepButton(audio: AudioControls, modifier: Modifier = Modifier, tile: Boolean = false) {
+private fun SleepButton(
+    audio: AudioControls,
+    modifier: Modifier = Modifier,
+    tile: Boolean = false,
+    onOpenChanged: ((Boolean) -> Unit)? = null,
+) {
     var open by remember { mutableStateOf(false) }
+    fun updateOpen(value: Boolean) {
+        open = value
+        onOpenChanged?.invoke(value)
+    }
     val remaining = audio.sleepRemainingMs
     Box(modifier) {
         ControlChip(
             tile = tile,
-            onClick = { open = true },
+            onClick = { updateOpen(true) },
             description = when {
                 remaining != null -> stringResource(R.string.sleep_timer_remaining, LibraryFormatters.position(remaining))
                 audio.sleepAtChapterEnd -> stringResource(R.string.sleep_timer_chapter_end)
@@ -980,13 +1032,13 @@ private fun SleepButton(audio: AudioControls, modifier: Modifier = Modifier, til
             }
             if (tile) Text(stringResource(R.string.sleep), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+        DropdownMenu(expanded = open, onDismissRequest = { updateOpen(false) }) {
             SleepPresetsMinutes.forEach { minutes ->
                 DropdownMenuItem(
                     text = { Text(pluralStringResource(R.plurals.sleep_minutes, minutes, minutes)) },
                     onClick = {
                         audio.onStartSleepTimer(minutes)
-                        open = false
+                        updateOpen(false)
                     },
                 )
             }
@@ -1000,7 +1052,7 @@ private fun SleepButton(audio: AudioControls, modifier: Modifier = Modifier, til
                     },
                     onClick = {
                         sleepAtEnd()
-                        open = false
+                        updateOpen(false)
                     },
                 )
             }
@@ -1010,7 +1062,7 @@ private fun SleepButton(audio: AudioControls, modifier: Modifier = Modifier, til
                     text = { Text(stringResource(R.string.sleep_turn_off)) },
                     onClick = {
                         audio.onCancelSleepTimer()
-                        open = false
+                        updateOpen(false)
                     },
                 )
             }

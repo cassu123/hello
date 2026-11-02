@@ -169,6 +169,7 @@ data class ReaderSettings(
     val volumeButtonsTurnPages: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
     val eInkOptimized: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
     val keepPlayingAfterAppClose: Boolean = false,
+    val keepScreenOn: Boolean = false,
     val alwaysShowBackToReadingPosition: Boolean = false,
     val brightnessFollowSystem: Boolean = true,
     val brightnessPercent: Int = 100,

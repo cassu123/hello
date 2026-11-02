@@ -68,6 +68,12 @@ interface AudioPlaybackController {
      */
     fun isPlaybackRequested(): Boolean?
 
+    /**
+     * Updates artwork on every media item in the current playlist without interrupting playback.
+     * If [expectedBookId] is non-null and the player has switched to another book, the update is skipped.
+     */
+    fun updateArtwork(artworkUri: Uri, expectedBookId: String? = null) {}
+
     /** Stops playback and unloads the media, keeping the session connection for the next book. */
     fun stop()
     fun release()
@@ -269,6 +275,30 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
     override fun isPlaybackRequested(): Boolean? {
         if (!hasLoadedMedia) return null
         return controller?.playWhenReady ?: if (pendingPlay) true else null
+    }
+
+    override fun updateArtwork(artworkUri: Uri, expectedBookId: String?) {
+        val player = controller ?: return
+        if (expectedBookId != null) {
+            val currentId = player.currentMediaItem?.mediaId
+            val expectedPrefix = PlaybackSession.mediaIdPrefix(expectedBookId)
+            if (currentId != null && !currentId.startsWith(expectedPrefix)) {
+                return
+            }
+        }
+        val count = player.mediaItemCount
+        if (count <= 0) return
+
+        for (i in 0 until count) {
+            val item = player.getMediaItemAt(i)
+            val updatedMetadata = item.mediaMetadata.buildUpon()
+                .setArtworkUri(artworkUri)
+                .build()
+            val updatedItem = item.buildUpon()
+                .setMediaMetadata(updatedMetadata)
+                .build()
+            player.replaceMediaItem(i, updatedItem)
+        }
     }
 
     override fun stop() {

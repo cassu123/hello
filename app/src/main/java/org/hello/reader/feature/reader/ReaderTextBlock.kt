@@ -111,18 +111,7 @@ fun ReaderTextBlock(
         return local.translate(origin)
     }
 
-    val isHeading = sentence.isChapterStart && textOffset == 0 && (
-        (sentence.chapterTitle != null && sentence.text.trim().equals(sentence.chapterTitle.trim(), ignoreCase = true)) ||
-        isChapterHeadingText(sentence.text)
-    )
-    val effectiveStyle = if (isHeading) {
-        style.copy(
-            fontWeight = FontWeight.Bold,
-            fontSize = style.fontSize * 1.15f,
-        )
-    } else {
-        style
-    }
+    val effectiveStyle = effectiveReaderTextStyle(sentence, style)
 
     val backgroundModifier = when {
         isActive -> Modifier.background(activeColor.copy(alpha = 0.38f))

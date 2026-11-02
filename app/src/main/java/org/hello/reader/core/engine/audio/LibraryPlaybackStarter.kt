@@ -69,9 +69,10 @@ object LibraryPlaybackStarter {
         val startPosMs = BookContentLoader.resolveCheckpointAudioPosition(effectiveCheckpoint, content)
 
         val coverUri = MediaLibraryTreeBuilder.ensureCoverCached(context, book.id, book.coverUrl)
-        if (coverUri != null && coverUri.scheme == "content" && callingPackage != null) {
-            runCatching {
-                context.grantUriPermission(callingPackage, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (coverUri != null && coverUri.scheme == "content") {
+            MediaLibraryTreeBuilder.grantCoverUriPermission(context, coverUri, MediaLibraryTreeBuilder.ANDROID_AUTO_PACKAGE)
+            if (callingPackage != null) {
+                MediaLibraryTreeBuilder.grantCoverUriPermission(context, coverUri, callingPackage)
             }
         }
 

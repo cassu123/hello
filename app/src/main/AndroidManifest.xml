@@ -83,6 +83,19 @@
                 android:resource="@xml/continue_reading_widget_info" />
         </receiver>
 
+        <!-- Home-Screen "Downloaded Books" Widget (Jetpack Glance) -->
+        <receiver
+            android:name=".feature.widget.DownloadedBooksWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_downloaded_books_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/downloaded_books_widget_info" />
+        </receiver>
+
         <!-- Bundled ML Kit barcode model: no Play Services download needed. -->
         <meta-data
             android:name="com.google.mlkit.vision.DEPENDENCIES"

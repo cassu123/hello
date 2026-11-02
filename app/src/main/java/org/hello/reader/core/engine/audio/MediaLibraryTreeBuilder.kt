@@ -1,6 +1,7 @@
 package org.hello.reader.core.engine.audio
 
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
 import androidx.annotation.OptIn
 import androidx.core.content.FileProvider
@@ -10,6 +11,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import java.io.File
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.hello.reader.BuildConfig
 import org.hello.reader.R
 import org.hello.reader.core.model.Book
@@ -35,6 +39,7 @@ object MediaLibraryTreeBuilder {
     const val CATEGORY_RECENT = "recent"
     const val MEDIA_ID_BOOK_PREFIX = "book:"
     const val FILE_PROVIDER_AUTHORITY = "${BuildConfig.APPLICATION_ID}.fileprovider"
+    const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
     const val MAX_RECENT_ITEMS = 25
 
     private val COVER_EXTENSIONS = listOf("jpg", "png", "webp", "jpeg")
@@ -53,6 +58,20 @@ object MediaLibraryTreeBuilder {
      */
     fun filterAudioBooks(books: List<Book>): List<Book> =
         books.filter(::isAudioEligible)
+
+    /**
+     * Paginates a list of items using zero-indexed [page] and positive [pageSize].
+     * Out-of-range pages return an empty list. Guards against integer overflow if
+     * [pageSize] is [Int.MAX_VALUE].
+     */
+    fun <T> paginate(items: List<T>, page: Int, pageSize: Int): List<T> {
+        if (page < 0 || pageSize <= 0 || items.isEmpty()) return emptyList()
+        val fromIndexLong = page.toLong() * pageSize.toLong()
+        if (fromIndexLong >= items.size) return emptyList()
+        val fromIndex = fromIndexLong.toInt()
+        val toIndex = (fromIndexLong + pageSize).coerceAtMost(items.size.toLong()).toInt()
+        return items.subList(fromIndex, toIndex)
+    }
 
     /**
      * Resolves a local content URI for the book cover via [FileProvider], or null if
@@ -105,6 +124,46 @@ object MediaLibraryTreeBuilder {
                 } else null
             } else null
         }.getOrNull()
+    }
+
+    /**
+     * Grants read URI permission on [uri] to [targetPackage] in a safe [runCatching] block.
+     * Only content URIs require and accept permission grants.
+     */
+    fun grantCoverUriPermission(context: Context, uri: Uri, targetPackage: String) {
+        if (uri.scheme == "content") {
+            runCatching {
+                context.grantUriPermission(targetPackage, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+    }
+
+    /**
+     * Resolves a local content or file URI for playback artwork, never returning an HTTP(S) URL.
+     *
+     * Bounded by [timeoutMs] (default 2s) on [Dispatchers.IO] so playback is not delayed by slow network.
+     * On timeout or missing cover, returns null.
+     * Automatically grants read URI permission to Android Auto ([ANDROID_AUTO_PACKAGE]) when a content
+     * URI is returned.
+     */
+    suspend fun resolvePlaybackArtworkUri(
+        context: Context,
+        bookId: String,
+        coverUrl: String?,
+        timeoutMs: Long = 2000L,
+    ): Uri? = withContext(Dispatchers.IO) {
+        val resolved = withTimeoutOrNull(timeoutMs) {
+            resolveCoverUri(context, bookId, coverUrl) ?: ensureCoverCached(context, bookId, coverUrl)
+        }
+        val safeUri = if (resolved != null && resolved.scheme != "http" && resolved.scheme != "https") {
+            resolved
+        } else {
+            null
+        }
+        if (safeUri != null && safeUri.scheme == "content") {
+            grantCoverUriPermission(context, safeUri, ANDROID_AUTO_PACKAGE)
+        }
+        safeUri
     }
 
     /**

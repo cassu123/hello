@@ -119,13 +119,20 @@ class PageCurlState(
         activeCorner = when {
             fwd && downPos.y >= totalHeight * 0.5f -> CurlCorner.BOTTOM_RIGHT
             fwd -> CurlCorner.TOP_RIGHT
+            !isDualPage && downPos.y >= totalHeight * 0.5f -> CurlCorner.BOTTOM_RIGHT
+            !isDualPage -> CurlCorner.TOP_RIGHT
             downPos.y >= totalHeight * 0.5f -> CurlCorner.BOTTOM_LEFT
             else -> CurlCorner.TOP_LEFT
         }
 
-        val initialX = if (fwd) leafWidth else 0f
+        val initialX = when {
+            fwd -> leafWidth
+            !isDualPage -> -leafWidth
+            else -> 0f
+        }
         val initialY = if (activeCorner.isBottomSide) totalHeight else 0f
-        touchPos = Offset(initialX + dragDelta.x, initialY + dragDelta.y)
+        val deltaX = if (!fwd && !isDualPage) dragDelta.x * 2f else dragDelta.x
+        touchPos = Offset(initialX + deltaX, initialY + dragDelta.y)
         pendingTargetSpread = if (fwd) currentSpreadIndex + 1 else currentSpreadIndex - 1
         isCurling = true
         return true
@@ -133,10 +140,19 @@ class PageCurlState(
 
     /** Updates touch position synchronously during drag frames. */
     fun onDragDelta(dragDelta: Offset, leafWidth: Float = 0f, totalHeight: Float = 0f) {
-        val next = touchPos + dragDelta
+        val scaledDeltaX = if (!isForward && !isDualPage) dragDelta.x * 2f else dragDelta.x
+        val next = touchPos + Offset(scaledDeltaX, dragDelta.y)
         touchPos = if (leafWidth > 0f) {
-            val minX = if (isForward) -leafWidth * 1.3f else -leafWidth * 0.1f
-            val maxX = if (isForward) leafWidth * 1.1f else leafWidth * 2.3f
+            val minX = when {
+                !isForward && !isDualPage -> -leafWidth * 1.1f
+                isForward -> -leafWidth * 1.3f
+                else -> -leafWidth * 0.1f
+            }
+            val maxX = when {
+                !isForward && !isDualPage -> leafWidth * 1.1f
+                isForward -> leafWidth * 1.1f
+                else -> leafWidth * 2.3f
+            }
             val maxY = if (totalHeight > 0f) totalHeight + 100f else next.y
             Offset(next.x.coerceIn(minX, maxX), next.y.coerceIn(-100f, maxY))
         } else {
@@ -147,10 +163,16 @@ class PageCurlState(
     /**
      * Determines whether the current drag progress and velocity completes the turn.
      */
-    fun shouldCompleteTurn(progress: Float, velocityX: Float): Boolean = if (isForward) {
-        (progress >= 0.40f && velocityX <= 0f) || velocityX < -600f
-    } else {
-        (progress >= 0.40f && velocityX >= 0f) || velocityX > 600f
+    fun shouldCompleteTurn(progress: Float, velocityX: Float): Boolean {
+        if (!isDualPage && !isForward) {
+            val turnAmount = 1f - progress
+            return (turnAmount >= 0.40f && velocityX >= 0f) || velocityX > 600f
+        }
+        return if (isForward) {
+            (progress >= 0.40f && velocityX <= 0f) || velocityX < -600f
+        } else {
+            (progress >= 0.40f && velocityX >= 0f) || velocityX > 600f
+        }
     }
 }
 
@@ -272,7 +294,11 @@ fun PageCurlFlipper(
                     onClearResumeHighlight()
                     val isFwd = delta > 0
                     state.isForward = isFwd
-                    state.activeCorner = if (isFwd) CurlCorner.BOTTOM_RIGHT else CurlCorner.BOTTOM_LEFT
+                    state.activeCorner = when {
+                        isFwd -> CurlCorner.BOTTOM_RIGHT
+                        !isDualPage -> CurlCorner.BOTTOM_RIGHT
+                        else -> CurlCorner.BOTTOM_LEFT
+                    }
                     state.isCurling = true
                     state.pendingTargetSpread = target
                     scope.launch {
@@ -311,7 +337,11 @@ fun PageCurlFlipper(
                         onClearResumeHighlight()
                         val isFwd = zone > 0
                         state.isForward = isFwd
-                        state.activeCorner = if (isFwd) CurlCorner.BOTTOM_RIGHT else CurlCorner.BOTTOM_LEFT
+                        state.activeCorner = when {
+                            isFwd -> CurlCorner.BOTTOM_RIGHT
+                            !isDualPage -> CurlCorner.BOTTOM_RIGHT
+                            else -> CurlCorner.BOTTOM_LEFT
+                        }
                         state.isCurling = true
                         state.pendingTargetSpread = target
                         scope.launch {
@@ -376,10 +406,10 @@ fun PageCurlFlipper(
                                 touch = state.touchPos,
                             )
                             val completesTurn = state.shouldCompleteTurn(result.progress, velocity.x)
-                            val targetX = if (state.isForward) {
-                                if (completesTurn) -leafWidth else leafWidth
-                            } else {
-                                if (completesTurn) 2f * leafWidth else 0f
+                            val targetX = when {
+                                state.isForward -> if (completesTurn) -leafWidth else leafWidth
+                                !isDualPage -> if (completesTurn) leafWidth else -leafWidth
+                                else -> if (completesTurn) 2f * leafWidth else 0f
                             }
                             val targetY = if (state.activeCorner.isBottomSide) totalHeight else 0f
                             val targetSpread = state.pendingTargetSpread
@@ -416,7 +446,11 @@ fun PageCurlFlipper(
                         onDragCancel = {
                             if (!dragActive) return@detectDragGestures
                             dragActive = false
-                            val targetX = if (state.isForward) leafWidth else 0f
+                            val targetX = when {
+                                state.isForward -> leafWidth
+                                !isDualPage -> -leafWidth
+                                else -> 0f
+                            }
                             val targetY = if (state.activeCorner.isBottomSide) totalHeight else 0f
                             scope.launch {
                                 try {
@@ -594,7 +628,11 @@ private fun DrawScope.drawCurlFrame(
     )
 
     if (!curl.isCurlActive || curl.progress <= 0.001f || (state.pendingTargetSpread != null && state.pendingTargetSpread == currentSpreadIndex)) {
-        drawLayer(currentLayer)
+        if (!isDualPage && !isFwd && state.pendingTargetSpread != null && state.pendingTargetSpread != currentSpreadIndex) {
+            drawLayer(prevLayer)
+        } else {
+            drawLayer(currentLayer)
+        }
         return
     }
 
@@ -917,8 +955,16 @@ private suspend fun runSyntheticCurl(
 ) {
     val pageW = leafSize.width
     val pageH = leafSize.height
-    val startX = if (isForward) pageW else 0f
-    val endX = if (isForward) -pageW else 2f * pageW
+    val startX = when {
+        isForward -> pageW
+        !state.isDualPage -> -pageW
+        else -> 0f
+    }
+    val endX = when {
+        isForward -> -pageW
+        !state.isDualPage -> pageW
+        else -> 2f * pageW
+    }
     val startY = if (state.activeCorner.isBottomSide) pageH else 0f
     val endY = if (state.activeCorner.isBottomSide) (pageH - 40f).coerceAtLeast(0f) else 40f
 

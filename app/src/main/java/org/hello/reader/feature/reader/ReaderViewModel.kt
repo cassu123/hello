@@ -1,5 +1,6 @@
 package org.hello.reader.feature.reader
 
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -39,6 +40,7 @@ import org.hello.reader.core.network.DictionaryEntry
 import org.hello.reader.core.network.DictionaryResult
 import org.hello.reader.core.security.SecurityVault
 import org.hello.reader.core.util.NaturalFileOrder
+import org.hello.reader.core.util.ReaderPerfTracker
 import org.hello.reader.feature.library.DownloadScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -114,6 +116,8 @@ class ReaderViewModel(
      */
     private val persistenceScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
     private val downloadScheduler: DownloadScheduler? = null,
+    private val cacheDir: File? = null,
+    private val resolveArtwork: (suspend (bookId: String, coverUrl: String?, timeoutMs: Long) -> Uri?)? = null,
 ) : ViewModel() {
 
     /**
@@ -336,6 +340,7 @@ class ReaderViewModel(
     private fun openBookSession() {
         // Opening writes lastOpenedAt, which re-emits the library; one open at a time.
         if (sessionJob?.isActive == true) return
+        ReaderPerfTracker.onSessionOpen()
         sessionJob = viewModelScope.launch {
             try {
                 bookRepository.markBookOpened(bookId)
@@ -385,7 +390,7 @@ class ReaderViewModel(
                 }
 
                 // Unzipping copies every narration track out of the EPUB; keep it off the main thread.
-                val content = withContext(Dispatchers.IO) { BookContentLoader.loadBookContent(currentBook, resolvedEpubPath, resolvedAudioPath) }
+                val content = withContext(Dispatchers.IO) { BookContentLoader.loadBookContent(currentBook, resolvedEpubPath, resolvedAudioPath, cacheDir) }
                 if (content == null) {
                     val hasLocal = !resolvedEpubPath.isNullOrBlank() || !resolvedAudioPath.isNullOrBlank()
                     if (currentBook.downloadStatus != DownloadStatus.DOWNLOADED || !hasLocal) {
@@ -420,12 +425,15 @@ class ReaderViewModel(
                 val savedSettings = preferencesRepository.settings.first()
                 preferredSpeed = ReaderStateMachine.snapSpeed(savedSettings.playbackSpeed)
                 val resolvedLocal = resolveCheckpoint(localCheckpoint, content)
+                val resolvedCoverUri = resolveArtwork?.invoke(currentBook.id, currentBook.coverUrl, INITIAL_ARTWORK_TIMEOUT_MS)
+                val artworkUriString = resolvedCoverUri?.toString()
+
                 if (content.audioTracks.isNotEmpty() && live == null) {
                     audioController.prepareTracks(
                         tracks = content.audioTracks,
                         title = currentBook.title,
                         artist = currentBook.authors.joinToString().ifBlank { null },
-                        artworkUri = currentBook.coverUrl,
+                        artworkUri = artworkUriString,
                         initialPositionMs = resolvedLocal?.audioPositionMs ?: 0L,
                         playbackSpeed = savedSettings.playbackSpeed,
                         bookId = currentBook.id,
@@ -436,7 +444,7 @@ class ReaderViewModel(
                         audioFile = content.audioFile,
                         title = currentBook.title,
                         artist = currentBook.authors.joinToString().ifBlank { null },
-                        artworkUri = currentBook.coverUrl,
+                        artworkUri = artworkUriString,
                         initialPositionMs = resolvedLocal?.audioPositionMs ?: 0L,
                         playbackSpeed = savedSettings.playbackSpeed,
                         bookId = currentBook.id,
@@ -452,6 +460,22 @@ class ReaderViewModel(
                 )
                 stateMachine.setPlaybackSpeed(savedSettings.playbackSpeed)
                 _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+
+                // After openBook: the retry's same-book check reads the state machine.
+                if (resolvedCoverUri == null && !currentBook.coverUrl.isNullOrBlank() && resolveArtwork != null) {
+                    val loadingBookId = currentBook.id
+                    val coverUrl = currentBook.coverUrl
+                    viewModelScope.launch(Dispatchers.IO) {
+                        val lateUri = resolveArtwork.invoke(loadingBookId, coverUrl, LATE_ARTWORK_TIMEOUT_MS)
+                        if (lateUri != null) {
+                            withContext(Dispatchers.Main) {
+                                if (bookId == loadingBookId && currentBook()?.id == loadingBookId) {
+                                    audioController.updateArtwork(lateUri, expectedBookId = loadingBookId)
+                                }
+                            }
+                        }
+                    }
+                }
 
                 if (live != null) {
                     // The audio is the freshest position there is; skip the server sync's override.
@@ -1111,6 +1135,9 @@ class ReaderViewModel(
     }
 
     companion object {
+        const val INITIAL_ARTWORK_TIMEOUT_MS = 2_000L
+        const val LATE_ARTWORK_TIMEOUT_MS = 30_000L
+
         /** "Previous chapter" restarts the current one when more than this far into it. */
         private const val RESTART_CHAPTER_THRESHOLD_MS = 3_000L
         private const val READING_SAVE_DEBOUNCE_MS = 2_000L
@@ -1131,6 +1158,10 @@ class ReaderViewModel(
                     playback = container.playbackSession,
                     persistenceScope = container.applicationScope,
                     downloadScheduler = container.downloadScheduler,
+                    cacheDir = app.cacheDir,
+                    resolveArtwork = { bId, coverUrl, timeoutMs ->
+                        org.hello.reader.core.engine.audio.MediaLibraryTreeBuilder.resolvePlaybackArtworkUri(app, bId, coverUrl, timeoutMs)
+                    },
                 ) as T
             }
         }

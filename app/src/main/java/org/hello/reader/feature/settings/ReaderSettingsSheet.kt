@@ -829,6 +829,12 @@ private fun MoreOptions(
             checked = settings.alwaysShowBackToReadingPosition,
             onCheckedChange = { enabled -> onUpdateSettings { it.copy(alwaysShowBackToReadingPosition = enabled) } },
         )
+        SwitchRow(
+            title = stringResource(R.string.setting_keep_screen_on),
+            subtitle = stringResource(R.string.setting_keep_screen_on_detail),
+            checked = settings.keepScreenOn,
+            onCheckedChange = { enabled -> onUpdateSettings { it.copy(keepScreenOn = enabled) } },
+        )
     }
 }
 

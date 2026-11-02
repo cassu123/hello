@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Add
+import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Code
 import androidx.compose.material.icons.outlined.Dns
@@ -69,6 +70,8 @@ import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
 import org.hello.reader.core.model.ReadingLayoutMode
 import org.hello.reader.core.model.ServerProfile
+import org.hello.reader.feature.whatsnew.WhatsNewRepository
+import org.hello.reader.feature.whatsnew.WhatsNewSheet
 import org.hello.reader.feature.library.ImportEvent
 import org.hello.reader.feature.library.LibraryFormatters
 import org.hello.reader.feature.library.message
@@ -108,6 +111,7 @@ fun SettingsScreen(
     val snackbars = remember { SnackbarHostState() }
     var showPrivacyPolicy by remember { mutableStateOf(false) }
     var showLicenses by remember { mutableStateOf(false) }
+    var showWhatsNew by remember { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     val openLink: (String) -> Unit = { url ->
         try {
@@ -310,6 +314,13 @@ fun SettingsScreen(
                 SettingsRow(title = stringResource(R.string.app_name), value = stringResource(R.string.version_name, BuildConfig.VERSION_NAME))
                 SettingsDivider()
                 SettingsRow(
+                    title = stringResource(R.string.whats_new),
+                    supporting = stringResource(R.string.whats_new_subtitle),
+                    leading = Icons.Outlined.AutoAwesome,
+                    onClick = { showWhatsNew = true },
+                )
+                SettingsDivider()
+                SettingsRow(
                     title = stringResource(R.string.community),
                     supporting = stringResource(R.string.join_discord),
                     leading = Icons.Outlined.Forum,
@@ -346,6 +357,13 @@ fun SettingsScreen(
         }
         if (showLicenses) {
             OpenSourceLicensesSheet(onDismiss = { showLicenses = false })
+        }
+        val whatsNewEntry = WhatsNewRepository.getNotesForDisplay(BuildConfig.VERSION_CODE).takeIf { showWhatsNew }
+        if (whatsNewEntry != null) {
+            WhatsNewSheet(
+                entry = whatsNewEntry,
+                onDismiss = { showWhatsNew = false },
+            )
         }
     }
 }

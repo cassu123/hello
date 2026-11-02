@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -50,6 +51,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -62,6 +64,8 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.delay
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -154,6 +158,50 @@ fun ReaderScreen(
     }
 }
 
+internal const val AUTO_HIDE_CHROME_DELAY_MS = 5_000L
+
+/**
+ * Pure helper determining whether the reader chrome should automatically hide.
+ *
+ * Rules:
+ * - Controls hide after 5s during playback in [ReaderMode.ReadaloudSynced].
+ * - Never hides when paused, in audio-only view, or when mode is not [ReaderMode.ReadaloudSynced].
+ * - Never hides when any sheet or dialog is open (settings, notebook, search, format, conflict, dictionary).
+ * - Never hides when text selection is active.
+ * - Never hides while a chrome dropdown menu (speed/sleep) is open or scrubber is dragging.
+ * - Never hides when touch exploration (screen reader/TalkBack) is enabled.
+ */
+internal fun shouldAutoHideChrome(
+    chromeVisible: Boolean,
+    isAudioPlaying: Boolean,
+    isAudioOnly: Boolean,
+    isReadaloudSynced: Boolean,
+    showSettingsSheet: Boolean = false,
+    showNotebook: Boolean = false,
+    showSearchSheet: Boolean = false,
+    showDownloadFormatSheet: Boolean = false,
+    hasActiveConflict: Boolean = false,
+    hasDictionary: Boolean = false,
+    hasTextSelection: Boolean = false,
+    isMenuOrDragActive: Boolean = false,
+    isTouchExplorationEnabled: Boolean = false,
+): Boolean {
+    if (!chromeVisible) return false
+    if (!isAudioPlaying) return false
+    if (isAudioOnly) return false
+    if (!isReadaloudSynced) return false
+    if (showSettingsSheet) return false
+    if (showNotebook) return false
+    if (showSearchSheet) return false
+    if (showDownloadFormatSheet) return false
+    if (hasActiveConflict) return false
+    if (hasDictionary) return false
+    if (hasTextSelection) return false
+    if (isMenuOrDragActive) return false
+    if (isTouchExplorationEnabled) return false
+    return true
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ReaderContent(
@@ -193,6 +241,24 @@ private fun ReaderContent(
     var spreadGutter by remember { mutableStateOf<Dp?>(null) }
 
     val context = LocalContext.current
+    var interactionCount by remember { mutableLongStateOf(0L) }
+    var isChromeControlActive by remember { mutableStateOf(false) }
+
+    var isTouchExplorationEnabled by remember {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        mutableStateOf(am?.isTouchExplorationEnabled == true)
+    }
+    DisposableEffect(context) {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+        val listener = AccessibilityManager.TouchExplorationStateChangeListener { enabled ->
+            isTouchExplorationEnabled = enabled
+        }
+        am?.addTouchExplorationStateChangeListener(listener)
+        onDispose {
+            am?.removeTouchExplorationStateChangeListener(listener)
+        }
+    }
+
     val clipboard = LocalClipboardManager.current
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -230,6 +296,7 @@ private fun ReaderContent(
     val isAudioOnly = isListeningOnly || (mode is ReaderMode.ReadaloudSynced && showAudioOnlyView)
     ImmersiveMode(enabled = !chromeVisible && !isAudioOnly)
     ReaderBrightnessController(settings = settings)
+    ReaderKeepScreenOn(enabled = settings.keepScreenOn)
 
     // Synced narration highlight. Silent reading has no active narration highlight.
     val activeElementId = when (val m = mode) {
@@ -297,6 +364,34 @@ private fun ReaderContent(
         ?.let { controls -> if (chapters.isNavigable) controls.copy(onOpenChapters = { showNotebook = true }) else controls }
 
     val isAudioPlaying = audio?.isPlaying == true
+
+    val shouldAutoHide = shouldAutoHideChrome(
+        chromeVisible = chromeVisible,
+        isAudioPlaying = isAudioPlaying,
+        isAudioOnly = isAudioOnly,
+        isReadaloudSynced = mode is ReaderMode.ReadaloudSynced,
+        showSettingsSheet = showSettingsSheet,
+        showNotebook = showNotebook,
+        showSearchSheet = showSearchSheet,
+        showDownloadFormatSheet = showDownloadFormatSheet,
+        hasActiveConflict = activeConflict != null && !dismissedConflict,
+        hasDictionary = dictionary != null,
+        hasTextSelection = selection != null,
+        isMenuOrDragActive = isChromeControlActive,
+        isTouchExplorationEnabled = isTouchExplorationEnabled,
+    )
+
+    LaunchedEffect(shouldAutoHide, interactionCount, isAudioPlaying) {
+        if (shouldAutoHide) {
+            delay(AUTO_HIDE_CHROME_DELAY_MS)
+            chromeVisible = false
+        }
+    }
+
+    LaunchedEffect(isChromeControlActive) {
+        interactionCount++
+    }
+
     var autoPlayAttempted by rememberSaveable { mutableStateOf(false) }
     LaunchedEffect(sessionLoaded, initialAudioOnlyView) {
         if (initialAudioOnlyView && sessionLoaded && !autoPlayAttempted) {
@@ -383,6 +478,17 @@ private fun ReaderContent(
             onSpreadGutterChanged = { spreadGutter = it },
             isFollowingNarration = isFollowingNarration,
             onFollowingNarrationChanged = viewModel::setFollowingNarration,
+            narrationProgress = {
+                val m = mode as? ReaderMode.ReadaloudSynced
+                val h = m?.highlight
+                if (h != null && h.clipEndMs > h.clipBeginMs) {
+                    ((m.audioPositionMs - h.clipBeginMs).toFloat() / (h.clipEndMs - h.clipBeginMs).toFloat()).coerceIn(0f, 1f)
+                } else {
+                    0f
+                }
+            },
+            fontFamilyName = settings.fontFamily.name,
+            customFontUri = settings.customFontUri,
             modifier = canvasModifier,
         )
     }
@@ -390,7 +496,17 @@ private fun ReaderContent(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(bgColor),
+            .background(bgColor)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (event.changes.isNotEmpty()) {
+                            interactionCount++
+                        }
+                    }
+                }
+            },
     ) {
         // The spine of a two-page spread runs the full height of the screen, through the system bar
         // areas the pages leave empty; the pages draw the same spine over their own area.
@@ -500,6 +616,7 @@ private fun ReaderContent(
                                     onListen = null,
                                     onToggleAudioOnlyView = { showAudioOnlyView = true },
                                     modifier = Modifier.fillMaxSize(),
+                                    onControlActiveChanged = { isChromeControlActive = it },
                                 )
                             },
                             modifier = Modifier
@@ -534,6 +651,7 @@ private fun ReaderContent(
                                     } else null,
                                     onToggleAudioOnlyView = null,
                                     modifier = Modifier.fillMaxSize(),
+                                    onControlActiveChanged = { isChromeControlActive = it },
                                 )
                             },
                             modifier = Modifier
@@ -660,6 +778,7 @@ private fun ReaderContent(
                             audio = audio,
                             onOpenAudioOnlyView = { showAudioOnlyView = true },
                             isEInk = settings.eInkOptimized || org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
+                            onControlActiveChanged = { isChromeControlActive = it },
                         )
                     } else {
                         ReaderToolbar(
@@ -673,6 +792,7 @@ private fun ReaderContent(
                             onToggleAudioOnlyView = if (m is ReaderMode.ReadaloudSynced) {
                                 { showAudioOnlyView = true }
                             } else null,
+                            onControlActiveChanged = { isChromeControlActive = it },
                         )
                     }
                 }
@@ -942,7 +1062,13 @@ internal fun readerTextStyle(settings: ReaderSettings, color: Color, fontFamily:
         fontWeight = FontWeight(400 + 100 * settings.boldWeight.coerceIn(0, 3)),
         textAlign = if (settings.textJustified) TextAlign.Justify else TextAlign.Start,
         hyphens = if (settings.textJustified) Hyphens.Auto else Hyphens.None,
-        lineBreak = if (settings.textJustified) LineBreak.Paragraph else LineBreak.Simple,
+        // LineBreak.Simple is used always (even when text is justified):
+        // LineBreak.Paragraph optimizes line breaks globally across the whole paragraph.
+        // During pagination, we measure the full paragraph, but render each page's fragment independently.
+        // If LineBreak.Paragraph is used, rendering a fragment substring alone can choose different break points
+        // than the whole-paragraph measurement, adding an extra line that overflows and gets vertically clipped.
+        // LineBreak.Simple uses greedy breaking, which is strictly stable for prefixes and line-aligned suffixes.
+        lineBreak = LineBreak.Simple,
     )
 }
 
@@ -987,6 +1113,20 @@ private fun ReaderBrightnessController(settings: ReaderSettings) {
                 lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
                 window.attributes = lp
             }
+        }
+    }
+}
+
+/**
+ * Keeps the screen awake while the reader is displayed if enabled, restoring default timeout on exit.
+ */
+@Composable
+private fun ReaderKeepScreenOn(enabled: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(enabled, view) {
+        view.keepScreenOn = enabled
+        onDispose {
+            view.keepScreenOn = false
         }
     }
 }

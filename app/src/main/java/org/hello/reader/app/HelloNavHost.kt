@@ -227,6 +227,7 @@ fun HelloNavHost(
                     viewModel = library,
                     onOpenSeries = { seriesUuid -> navController.navigate(SeriesDetailRoute(seriesUuid)) },
                     onOpenCollection = { collectionUuid -> navController.navigate(CollectionDetailRoute(collectionUuid)) },
+                    isOpeningBook = !initialBookId.isNullOrBlank(),
                 )
             }
             composable<LibraryRoute> {

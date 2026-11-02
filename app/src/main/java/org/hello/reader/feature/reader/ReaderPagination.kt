@@ -1,9 +1,65 @@
 package org.hello.reader.feature.reader
 
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import java.util.ArrayDeque
+import java.util.IdentityHashMap
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.hello.reader.core.engine.smil.isChapterHeadingText
 
-/** One measured line of a paragraph: its character span and rendered height in px. */
-data class MeasuredLine(val start: Int, val end: Int, val height: Float)
+/**
+ * Detects whether a line break at index [end] within [text] splits a word in half.
+ *
+ * True when:
+ * - Both characters at [end - 1] and [end] are letters or digits, or
+ * - The character at [end - 1] is a soft hyphen (U+00AD).
+ *
+ * Blank lines and whitespace-ending lines are not flagged.
+ */
+fun isMidWordBreak(text: String, end: Int): Boolean {
+    if (end <= 0 || end >= text.length) return false
+    val charBefore = text[end - 1]
+    if (charBefore == '\u00AD') return true
+    val charAfter = text[end]
+    return charBefore.isLetterOrDigit() && charAfter.isLetterOrDigit()
+}
+
+/**
+ * Shared helper for detecting chapter headings.
+ * Evaluates heading criteria identically for whole-paragraph measurement and fragment rendering,
+ * without conditioning on textOffset so continuation fragments match their measured layout.
+ */
+internal fun isChapterHeading(sentence: ReaderSentenceItem): Boolean {
+    return sentence.isChapterStart && (
+        (sentence.chapterTitle != null && sentence.text.trim().equals(sentence.chapterTitle.trim(), ignoreCase = true)) ||
+        isChapterHeadingText(sentence.text)
+    )
+}
+
+/**
+ * Returns the effective [TextStyle] for [sentence], applying bold and 1.15x font size for chapter headings.
+ */
+internal fun effectiveReaderTextStyle(sentence: ReaderSentenceItem, baseStyle: TextStyle): TextStyle {
+    return if (isChapterHeading(sentence)) {
+        baseStyle.copy(
+            fontWeight = FontWeight.Bold,
+            fontSize = baseStyle.fontSize * 1.15f,
+        )
+    } else {
+        baseStyle
+    }
+}
+
+/** One measured line of a paragraph: its character span, rendered height in px, and mid-word flag. */
+data class MeasuredLine(
+    val start: Int,
+    val end: Int,
+    val height: Float,
+    val endsMidWord: Boolean = false,
+)
 
 /** A contiguous run of one paragraph's lines that sits on a single page. */
 data class PageFragment(val sentence: ReaderSentenceItem, val start: Int, val end: Int) {
@@ -39,6 +95,72 @@ data class ReaderSpread(
  */
 object ReaderPaginator {
 
+    /** Reserved height in pixels per rendered block on a page to avoid rounding-induced vertical clipping. */
+    const val PER_BLOCK_HEIGHT_RESERVE_PX = 1f
+
+    private data class PlacedLine(
+        val sentence: ReaderSentenceItem,
+        val line: MeasuredLine,
+        val gap: Float,
+    )
+
+    /**
+     * Measures layout lines for [sentences] in parallel across up to [maxWorkers] coroutines on [Dispatchers.Default].
+     *
+     * [measureChunk] is invoked per worker coroutine with a slice of sentences and returns
+     * the measured lines for each sentence in that chunk in the same order.
+     */
+    suspend fun measureSentencesParallel(
+        sentences: List<ReaderSentenceItem>,
+        maxWorkers: Int = minOf(4, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1),
+        measureChunk: (sentences: List<ReaderSentenceItem>) -> List<List<MeasuredLine>>,
+    ): List<List<MeasuredLine>> {
+        if (sentences.isEmpty()) return emptyList()
+        val workerCount = maxWorkers.coerceIn(1, sentences.size)
+        if (workerCount == 1) {
+            return measureChunk(sentences)
+        }
+        val chunkSize = (sentences.size + workerCount - 1) / workerCount
+        val chunks = sentences.chunked(chunkSize)
+        return coroutineScope {
+            chunks.map { chunk ->
+                async(Dispatchers.Default) {
+                    measureChunk(chunk)
+                }
+            }.awaitAll().flatten()
+        }
+    }
+
+    /**
+     * Parallel pagination pipeline:
+     * 1. Filters out blank sentences before measuring so blank sentences never trigger measuring
+     *    and never shift indices.
+     * 2. Measures layout lines for non-blank sentences in parallel across up to [maxWorkers] coroutines on [Dispatchers.Default].
+     * 3. Indexes measured lines by sentence object identity ([java.util.IdentityHashMap]).
+     * 4. Runs sequential greedy pagination ([paginate]) looking lines up by sentence identity.
+     */
+    suspend fun paginateParallel(
+        sentences: List<ReaderSentenceItem>,
+        pageHeightPx: Float,
+        paragraphSpacingPx: Float,
+        maxWorkers: Int = minOf(4, Runtime.getRuntime().availableProcessors()).coerceAtLeast(1),
+        measureChunk: (sentences: List<ReaderSentenceItem>) -> List<List<MeasuredLine>>,
+    ): List<ReaderPage> {
+        if (pageHeightPx <= 0f || sentences.isEmpty()) return emptyList()
+        val nonBlank = sentences.filter { it.text.isNotBlank() }
+        if (nonBlank.isEmpty()) return emptyList()
+
+        val measured = measureSentencesParallel(nonBlank, maxWorkers, measureChunk)
+        val measuredMap = java.util.IdentityHashMap<ReaderSentenceItem, List<MeasuredLine>>(nonBlank.size)
+        for (i in nonBlank.indices) {
+            measuredMap[nonBlank[i]] = measured[i]
+        }
+
+        return paginate(sentences, pageHeightPx, paragraphSpacingPx) { sentence ->
+            measuredMap[sentence] ?: emptyList()
+        }
+    }
+
     fun paginate(
         sentences: List<ReaderSentenceItem>,
         pageHeight: Float,
@@ -47,58 +169,132 @@ object ReaderPaginator {
     ): List<ReaderPage> {
         require(pageHeight > 0f) { "pageHeight must be positive" }
         val pages = mutableListOf<ReaderPage>()
-        val current = mutableListOf<PageFragment>()
+        val linesOnPage = mutableListOf<PlacedLine>()
         var used = 0f
+        var currentBlockCount = 0
 
-        fun flush() {
-            if (current.isNotEmpty()) pages += ReaderPage(current.toList())
-            current.clear()
+        fun flushPage() {
+            if (linesOnPage.isEmpty()) return
+            val fragments = mutableListOf<PageFragment>()
+            var currentSentence = linesOnPage.first().sentence
+            var fragmentStart = linesOnPage.first().line.start
+            var fragmentEnd = linesOnPage.first().line.end
+
+            for (i in 1 until linesOnPage.size) {
+                val placed = linesOnPage[i]
+                if (placed.sentence === currentSentence) {
+                    fragmentEnd = placed.line.end
+                } else {
+                    fragments += PageFragment(currentSentence, fragmentStart, fragmentEnd)
+                    currentSentence = placed.sentence
+                    fragmentStart = placed.line.start
+                    fragmentEnd = placed.line.end
+                }
+            }
+            fragments += PageFragment(currentSentence, fragmentStart, fragmentEnd)
+            pages += ReaderPage(fragments)
+            linesOnPage.clear()
             used = 0f
+            currentBlockCount = 0
         }
 
+        val pendingLines = ArrayDeque<Pair<ReaderSentenceItem, MeasuredLine>>()
         var previousHref: String? = null
+
         for (sentence in sentences) {
             if (sentence.text.isBlank()) continue
             val isNewDocument = previousHref != null && sentence.textHref != previousHref
             val isNewChapter = isNewDocument || (previousHref != null && sentence.isChapterStart)
             previousHref = sentence.textHref
 
-            if (isNewChapter && current.isNotEmpty()) {
-                val hasBodyText = current.any { frag ->
-                    !frag.sentence.isChapterStart && !isChapterHeadingText(frag.sentence.text)
+            if (isNewChapter && (linesOnPage.isNotEmpty() || pendingLines.isNotEmpty())) {
+                val hasBodyText = linesOnPage.any { placed ->
+                    !placed.sentence.isChapterStart && !isChapterHeadingText(placed.sentence.text)
                 }
                 if (hasBodyText || isNewDocument) {
-                    flush()
+                    flushPage()
                 }
             }
 
-            val lines = measure(sentence).filter { it.end > it.start }
-            if (lines.isEmpty()) continue
-            var fragmentStart = lines.first().start
-            var fragmentEnd = fragmentStart
-            var gap = if (current.isEmpty()) 0f else paragraphSpacing
+            val measured = measure(sentence).filter { it.end > it.start }
+            for (line in measured) {
+                pendingLines.add(sentence to line)
+            }
 
-            for (line in lines) {
+            while (pendingLines.isNotEmpty()) {
+                val (itemSentence, line) = pendingLines.removeFirst()
+
+                val isNewBlock = linesOnPage.isEmpty() || linesOnPage.last().sentence !== itemSentence
+                val gap = if (linesOnPage.isEmpty()) 0f else if (isNewBlock) paragraphSpacing else 0f
                 val needed = gap + line.height
-                if (used + needed > pageHeight && (current.isNotEmpty() || fragmentEnd > fragmentStart)) {
-                    if (fragmentEnd > fragmentStart) current += PageFragment(sentence, fragmentStart, fragmentEnd)
-                    flush()
-                    fragmentStart = line.start
-                    gap = 0f
+                val nextBlockCount = if (isNewBlock) currentBlockCount + 1 else currentBlockCount
+                val reserve = nextBlockCount * PER_BLOCK_HEIGHT_RESERVE_PX
+
+                if (used + needed + reserve > pageHeight && linesOnPage.isNotEmpty()) {
+                    // Line does not fit on current page. Push line back onto pending queue for next page.
+                    pendingLines.addFirst(itemSentence to line)
+
+                    // If the page's last line ends mid-word, move it to next page too (repeating for mid-word chain),
+                    // unless doing so would leave the page completely empty.
+                    while (linesOnPage.size > 1 && linesOnPage.last().line.endsMidWord) {
+                        val moved = linesOnPage.removeAt(linesOnPage.lastIndex)
+                        used -= (moved.gap + moved.line.height)
+                        pendingLines.addFirst(moved.sentence to moved.line)
+                    }
+
+                    flushPage()
+                } else {
+                    linesOnPage += PlacedLine(itemSentence, line, gap)
+                    used += needed
+                    currentBlockCount = nextBlockCount
                 }
-                used += gap + line.height
-                gap = 0f
-                fragmentEnd = line.end
             }
-            current += PageFragment(sentence, fragmentStart, fragmentEnd)
         }
-        flush()
+
+        flushPage()
         return pages
     }
 
     /** Index of the page showing [elementId], or null if it isn't on any page. */
     fun pageOf(pages: List<ReaderPage>, elementId: String?): Int? =
         elementId?.let { id -> pages.indexOfFirst { it.contains(id) }.takeIf { it >= 0 } }
+
+    /**
+     * Index of the page showing the narration character at [progress] (0..1) within [elementId].
+     *
+     * For an unsplit element, returns the same page as [pageOf].
+     * For an element split across multiple pages, collects its fragments in page order and resolves
+     * which page holds the character at [progress] * totalCharacters.
+     * Returns null if [elementId] is null or not found on any page.
+     */
+    fun pageForNarration(pages: List<ReaderPage>, elementId: String?, progress: Float): Int? {
+        if (elementId == null) return null
+        val matching = mutableListOf<Pair<Int, PageFragment>>()
+        for ((pageIndex, page) in pages.withIndex()) {
+            for (fragment in page.fragments) {
+                if (fragment.sentence.elementId == elementId) {
+                    matching.add(pageIndex to fragment)
+                }
+            }
+        }
+        if (matching.isEmpty()) return null
+        if (matching.size == 1) return matching.first().first
+
+        val totalChars = matching.sumOf { (it.second.end - it.second.start) }
+        if (totalChars <= 0) return matching.first().first
+
+        val clampedProgress = progress.coerceIn(0f, 1f)
+        val targetChar = (clampedProgress * totalChars).toInt().coerceIn(0, totalChars - 1)
+
+        var accumulated = 0
+        for ((pageIndex, fragment) in matching) {
+            accumulated += (fragment.end - fragment.start)
+            if (targetChar < accumulated) {
+                return pageIndex
+            }
+        }
+        return matching.last().first
+    }
 
     /** Number of spreads for the given page count: always ceil(pageCount / 2). */
     fun spreadCount(pageCount: Int): Int = if (pageCount <= 0) 0 else (pageCount + 1) / 2
