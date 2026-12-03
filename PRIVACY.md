@@ -18,8 +18,8 @@ The developers of Hello Reader do not operate analytics servers, user tracking d
 
 ## 3. Storage, Encryption, and Backups
 - **Downloaded Media & Library Data:** Downloaded e-books, audio files, covers, reading checkpoints, and bookmarks are stored in private application storage on your device.
-- **Authentication Tokens:** When you sign in to a Storyteller server, the server issues an authentication token. This token (not your password) is stored in encrypted storage backed by the Android Keystore (`EncryptedSharedPreferences`). Passwords are not retained once authentication is complete.
-- **Android Cloud Backup:** The app allows standard Android system backups (`allowBackup=true`). If Android Backup is active on your device, local databases (including book metadata, reading positions, bookmarks, and preferences) may be backed up to your personal Google account. The encrypted credential vault (`hello_secure_vault.xml`) is explicitly excluded from backups and device-to-device transfers.
+- **Authentication Tokens:** When you sign in to a Storyteller server, the server issues an authentication token. This token (not your password) is stored in encrypted storage using Google Tink (AES-256-GCM AEAD) backed by the Android Keystore. Passwords are not retained once authentication is complete.
+- **Android Cloud Backup:** Local databases are excluded from Android system backups and device transfers by default. If you opt in to library backups in **Settings**, your library metadata, reading positions, and bookmarks may be backed up to your personal Google account. The encrypted credential vault and its keyset are always excluded from backups and device-to-device transfers.
 
 ## 4. Device Permissions
 - **Camera (`android.permission.CAMERA`):** Used solely for scanning QR codes during server connection setup. Optical barcode scanning runs on-device using the Google ML Kit Barcode Scanning SDK (`com.google.mlkit:barcode-scanning`). Camera frames are processed in memory and are not stored or transmitted. As documented by Google, the ML Kit library may transmit diagnostic and usage metrics to Google.

@@ -24,7 +24,7 @@ org.hello.reader/
 │   │   ├── LocalBookImporter.kt
 │   │   ├── ReaderPreferencesRepository.kt
 │   │   └── ServerConnectionRepository.kt
-│   ├── database/                       # Room SQLite persistence (schema v7)
+│   ├── database/                       # Room SQLite persistence (schema v8)
 │   │   ├── HelloDatabase.kt
 │   │   ├── converter/DatabaseConverters.kt
 │   │   ├── dao/
@@ -81,9 +81,12 @@ org.hello.reader/
 │   │   └── model/
 │   │       ├── CatalogParser.kt
 │   │       └── StorytellerDtos.kt
-│   ├── security/                       # Keystore-backed profile storage
+│   ├── security/                       # Tink AEAD & Keystore-backed profile storage
 │   │   ├── EncryptedProfileStore.kt
-│   │   └── SecurityVault.kt
+│   │   ├── SecurityVault.kt
+│   │   ├── TinkVaultStorage.kt
+│   │   ├── VaultMigration.kt
+│   │   └── VaultStorage.kt
 │   └── util/
 │       ├── DeviceProfile.kt            # E-ink hardware detection
 │       ├── HardwareKeyDispatcher.kt    # Volume-button page turns
@@ -95,7 +98,7 @@ org.hello.reader/
 │   ├── player/                         # Persistent MiniPlayer bar & FullAudioPlayerSheet
 │   ├── reader/                         # Compose EPUB reader, pagination, page curl, foldables
 │   ├── settings/                       # Reader typography, theme editor, about & legal sheets
-│   └── widget/                         # Jetpack Glance Continue Reading home-screen widget
+│   └── widget/                         # Jetpack Glance home-screen widgets & configuration
 └── ui/
     ├── components/                     # Shared Compose UI components & wordmark
     └── theme/                          # Material 3 design tokens, typography & color schemes
@@ -107,7 +110,7 @@ org.hello.reader/
 
 ### 2.1 Server Profile (`ServerProfile.kt`)
 
-Represents a self-hosted Storyteller server configuration stored in `EncryptedSharedPreferences` backed by the Android Keystore.
+Represents a self-hosted Storyteller server configuration stored in encrypted storage (`TinkVaultStorage`, AES-256-GCM AEAD) backed by the Android Keystore.
 
 ```kotlin
 @Serializable
@@ -162,13 +165,13 @@ Tracks reading and listening positions bi-directionally per `(bookId, serverId, 
 - When a position push succeeds, `BookRepository` refreshes the book's metadata (`refreshBookStatusFromServer`) so server-side status changes are reflected locally.
 - If a book is marked **To read** (`isToReadStatus`), its stale server progress bar is hidden on cards and detail screens and it is excluded from **Continue reading** until the user actually advances in the book (turning a page while reading or playing audio narration), which promotes the book to **Reading** (`promoteToReadingIfNeeded`).
 - Storyteller does not support clearing a book's reading status to null; status updates select one of the server's valid statuses (**To read**, **Reading**, **Read**, or custom server statuses).
-- If the server returns HTTP `409` or a remote position newer than the local dirty checkpoint that diverges by more than 60 seconds (`conflictsWith`), a `SyncConflict` is recorded so the user can choose between the server and device position.
+- When a newer cloud position differs substantially from the saved device position, the reader asks which position to keep. This includes a device position that has already synced. The repository scopes the choice to the book and account and keeps the device position until the reader chooses.
 
 ---
 
 ## 3. Local Persistence Layer: Room Database (`HelloDatabase.kt`)
 
-`HelloDatabase` (version 7, schema exported under `app/schemas/`) enforces multi-tenant isolation through composite primary keys and indices scoped by `(server_id, user_id)`:
+`HelloDatabase` (version 8, schema exported under `app/schemas/`) enforces multi-tenant isolation through composite primary keys and indices scoped by `(server_id, user_id)`:
 
 - **`books` (`BookEntity`)**: Catalog metadata, format availability flags (`has_readaloud`, `has_ebook`, `has_audiobook`), active `media_type`, `download_status`, `download_progress`, `local_file_path`, `local_audio_path`, `sha256_checksum`, and reading status/ratings metadata.
 - **`book_downloads` (`BookDownloadEntity`)**: Per-format (`READALOUD`, `EBOOK_ONLY`, `AUDIO_ONLY`) download status, local path, byte size, and SHA-256 checksum.
@@ -233,6 +236,7 @@ A book opens in `ReadaloudSynced` only when its readaloud asset is downloaded on
   - When `PageCurlFlipper` completes a forward or backward curl animation, `onTurnCommitted` updates `curlSpreadIndex` before `pageCurlState.reset()` clears `isCurling` in the same synchronous frame so the outgoing page never flashes before the new spread renders.
   - While narration is paused in `ReadaloudSynced`, turning pages updates only the visible spread without overwriting the paused audio position, SMIL highlight, or saved checkpoint; if the user pages away from the active sentence, a **"Jump to audio"** pill scrolls back to the narration position. While narration is playing, manual page turns disengage auto-follow (`isFollowingNarration = false`) until the user taps **"Jump to audio"** or double-taps a sentence on the new page.
 - **`FoldableLayout`**: Supports two-page spreads on tablets/unfolded foldables and a split tabletop layout when a foldable hinge is half-opened.
+- **Comic Guided Panel View (`ComicPanelDetector`, `ComicZoomState`, `ReaderImageBlock`, `ComicGuidedHudOverlay`)**: Performs on-device recursive XY-cut gutter segmentation (with white/gray/black/transparent gutter handling and LTR/RTL Manga reading order) on extracted comic page images without altering Storyteller EPUB/CBZ sources. `ReaderSettings.comicReadingMode` toggles between **Full Page** (`PAGE`) and **Guided Panels** (`GUIDED_PANELS`), framing each panel inside the viewport without cropping across phones, foldables, tablets, and E-Ink displays.
 - **`DeviceProfile` (E-Ink Mode)**: Detects e-ink devices (Onyx Boox, Hisense, Kobo, Tolino, PocketBook, Supernote, Boyue/Meebook, Bigme, InkPalm, and rockchip/epd hardware tags) or honors the user's manual toggle to disable page-turn animations and translucency, switch to high-contrast borders, and trigger periodic full-screen refreshes to clear display ghosting.
 
 ### 5.3 Docked Mini-Player, Persistent Mini-Player, Full Player & Background Service
@@ -259,10 +263,11 @@ All databases, credentials, and downloaded or imported book files reside inside 
 ├── databases/
 │   └── hello_local.db                  # Room DB scoped by (server_id, user_id)
 ├── datastore/
-│   └── reader_preferences.preferences_pb
+│   └── hello_reader_preferences.preferences_pb
 ├── shared_prefs/
-│   └── hello_secure_vault.xml          # EncryptedSharedPreferences (AES256-SIV / AES256-GCM)
+│   └── hello_vault_keyset.xml          # Android Keystore-wrapped Tink AEAD keyset
 └── files/
+    ├── vault/                          # Encrypted Tink AEAD profile store (excluded from backups)
     ├── servers/
     │   └── {server_id}/
     │       └── books/
@@ -277,3 +282,16 @@ All databases, credentials, and downloaded or imported book files reside inside 
     └── covers/
         └── {book_id}.jpg               # Cached & extracted book cover images
 ```
+
+## 7. Exported Entry Points (security)
+
+Components other apps can reach, from the merged release manifest:
+
+| Component | Why it's exported | Protection |
+|---|---|---|
+| `MainActivity` | Launcher | `EXTRA_OPEN_BOOK_ID` is accepted only if it's a well-formed id (`ExternalBookRequest`); the book opens only if the active profile has it. No data is returned to the caller. |
+| `NarrationPlayerService` | Media3 controllers (system UI, Bluetooth, Android Auto) must bind | `MediaControllerTrust`: trusted controllers get the library and cover grants; every other app gets play/pause/seek/skip only. |
+| `WidgetConfigActivity` | The launcher opens it to configure a widget | The widget id must belong to one of our three widget receivers (`WidgetConfig.isValidProvider`), otherwise nothing is written. |
+| Widget receivers (3) | `APPWIDGET_UPDATE` from the launcher | Standard Glance receivers. |
+
+Not exported: `FileProvider` (covers only, granted per URI). The app has no deep links or custom URL schemes. The login screen blocks screenshots and ignores touches while another app draws on top of it (`SensitiveScreen`).
