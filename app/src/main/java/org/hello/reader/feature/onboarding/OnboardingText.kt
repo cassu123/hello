@@ -14,6 +14,8 @@ fun ConnectionError.text(): String = when (this) {
     ConnectionError.Unreachable -> stringResource(R.string.error_unreachable)
     ConnectionError.Timeout -> stringResource(R.string.error_timeout)
     ConnectionError.TlsFailure -> stringResource(R.string.error_tls)
+    ConnectionError.DowngradeBlocked -> stringResource(R.string.error_downgrade_blocked)
+    ConnectionError.InsecureHttpNotAcknowledged -> stringResource(R.string.error_insecure_http_blocked)
     ConnectionError.NotStoryteller -> stringResource(R.string.error_not_storyteller)
     is ConnectionError.Unhealthy -> stringResource(R.string.error_unhealthy, status)
     ConnectionError.InvalidCredentials -> stringResource(R.string.error_invalid_credentials)

@@ -4,15 +4,21 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import org.hello.reader.core.model.PreferredReaderMode
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
+import org.hello.reader.core.util.AppLog
 
 private val Context.readerPreferencesDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "hello_reader_preferences",
@@ -33,15 +39,24 @@ class ReaderPreferencesRepository(
 
     internal fun decodeSettings(raw: String): ReaderSettings {
         val decoded = json.decodeFromString(ReaderSettings.serializer(), raw)
-        val root = runCatching { Json.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return decoded
+        val existingIds = decoded.readingProfiles.map { it.id }.toSet()
+        val missingDefaults = org.hello.reader.core.model.DefaultReadingProfiles.filter { it.id !in existingIds }
+        val withProfiles = if (missingDefaults.isEmpty()) {
+            decoded
+        } else {
+            decoded.copy(readingProfiles = decoded.readingProfiles + missingDefaults)
+        }
+        val root = runCatching { Json.parseToJsonElement(raw).jsonObject }
+            .onFailure { AppLog.w("ReaderPreferences", "Saved settings aren't a JSON object", it) }
+            .getOrNull() ?: return withProfiles
 
         val hasLightKey = root.containsKey("selectedLightTheme")
         val hasDarkKey = root.containsKey("selectedDarkTheme")
-        if (hasLightKey && hasDarkKey) return decoded
+        if (hasLightKey && hasDarkKey) return withProfiles
 
-        val preset = decoded.themePreset
+        val preset = withProfiles.themePreset
         val isNight = if (preset == ReaderThemePreset.CUSTOM) {
-            decoded.customIsNight
+            withProfiles.customIsNight
         } else {
             preset.isNight
         }
@@ -51,9 +66,9 @@ class ReaderPreferencesRepository(
             preset.name
         }
 
-        return decoded.copy(
-            selectedLightTheme = if (!hasLightKey && !isNight) themeKey else decoded.selectedLightTheme,
-            selectedDarkTheme = if (!hasDarkKey && isNight) themeKey else decoded.selectedDarkTheme,
+        return withProfiles.copy(
+            selectedLightTheme = if (!hasLightKey && !isNight) themeKey else withProfiles.selectedLightTheme,
+            selectedDarkTheme = if (!hasDarkKey && isNight) themeKey else withProfiles.selectedDarkTheme,
         )
     }
 
@@ -83,6 +98,13 @@ class ReaderPreferencesRepository(
         }
     }
 
+    /** Learned silent reading speed, kept out of [ReaderSettings] because it changes as you read. */
+    val readingWordsPerMinute: Flow<Float?> = dataStore.data.map { it[KEY_READING_WPM] }
+
+    suspend fun saveReadingWordsPerMinute(wordsPerMinute: Float) {
+        dataStore.edit { it[KEY_READING_WPM] = wordsPerMinute }
+    }
+
     val homeShelvesJson: Flow<String?> = homeShelvesJson(null)
 
     fun homeShelvesJson(profileKey: String?): Flow<String?> = dataStore.data.map { prefs ->
@@ -97,8 +119,40 @@ class ReaderPreferencesRepository(
         }
     }
 
+    fun observeBookMode(bookId: String, serverId: String, userId: String): Flow<PreferredReaderMode?> {
+        val key = bookModesKey(serverId, userId)
+        return dataStore.data.map { decodeBookModes(it[key])[bookId] }
+    }
+
+    suspend fun getBookMode(bookId: String, serverId: String, userId: String): PreferredReaderMode? =
+        observeBookMode(bookId, serverId, userId).first()
+
+    suspend fun setBookMode(bookId: String, serverId: String, userId: String, mode: PreferredReaderMode) {
+        val key = bookModesKey(serverId, userId)
+        dataStore.edit { prefs ->
+            val current = decodeBookModes(prefs[key])
+            if (current[bookId] == mode) return@edit
+            val updated = current.toMutableMap().apply { put(bookId, mode) }
+            prefs[key] = json.encodeToString(BOOK_MODES_SERIALIZER, updated)
+        }
+    }
+
+    private fun bookModesKey(serverId: String, userId: String) =
+        stringPreferencesKey("book_reader_modes_${serverId.length}_${serverId}_$userId")
+
+    private fun decodeBookModes(raw: String?): Map<String, PreferredReaderMode> {
+        if (raw.isNullOrBlank()) return emptyMap()
+        return runCatching {
+            json.decodeFromString(BOOK_MODES_SERIALIZER, raw)
+        }.onFailure {
+            AppLog.w("ReaderPreferences", "Saved book modes could not be decoded", it)
+        }.getOrDefault(emptyMap())
+    }
+
     private companion object {
+        val BOOK_MODES_SERIALIZER = MapSerializer(String.serializer(), PreferredReaderMode.serializer())
         val KEY_SETTINGS_JSON = stringPreferencesKey("reader_settings_json")
+        val KEY_READING_WPM = floatPreferencesKey("reading_words_per_minute")
         val KEY_HOME_SHELVES_JSON = stringPreferencesKey("home_shelves_json")
     }
 }

@@ -1,6 +1,8 @@
 package org.hello.reader.feature.library
 
 import org.hello.reader.core.data.UnsupportedBookFormatException
+import org.hello.reader.core.error.AppError
+import org.hello.reader.core.error.ErrorMapper
 import org.hello.reader.core.model.Book
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -15,7 +17,11 @@ import kotlinx.coroutines.launch
 sealed interface ImportEvent {
     data class Imported(val book: Book) : ImportEvent
     /** [unsupportedFileName] is set when the file isn't a book format Hello reads. */
-    data class Failed(val unsupportedFileName: String? = null) : ImportEvent
+    data class Failed(
+        val unsupportedFileName: String? = null,
+        val invalidFileName: String? = null,
+        val error: AppError? = null,
+    ) : ImportEvent
 }
 
 /**
@@ -45,7 +51,13 @@ class BookImportController<S>(
                 _events.emit(
                     result.fold(
                         onSuccess = { ImportEvent.Imported(it) },
-                        onFailure = { ImportEvent.Failed((it as? UnsupportedBookFormatException)?.fileName) },
+                        onFailure = {
+                            ImportEvent.Failed(
+                                unsupportedFileName = (it as? UnsupportedBookFormatException)?.fileName,
+                                invalidFileName = (it as? org.hello.reader.core.data.InvalidBookFileException)?.fileName,
+                                error = ErrorMapper.fromBookThrowable(it),
+                            )
+                        },
                     ),
                 )
             } finally {

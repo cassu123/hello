@@ -1,5 +1,16 @@
 package org.hello.reader.feature.settings
 
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Checkbox
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import android.content.Intent
+import androidx.compose.material.icons.outlined.BugReport
+import androidx.compose.material.icons.outlined.DeleteOutline
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.hello.reader.core.util.CrashLog
 import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -65,6 +76,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.hello.reader.BuildConfig
 import org.hello.reader.R
+import org.hello.reader.core.model.ComicReadingMode
 import org.hello.reader.core.model.DarkModePreference
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
@@ -83,6 +95,7 @@ import org.hello.reader.ui.components.SettingsDivider
 import org.hello.reader.ui.components.SettingsGroup
 import org.hello.reader.ui.components.SettingsRow
 import org.hello.reader.ui.components.SettingsSwitchRow
+import org.hello.reader.ui.components.StatusBarScrim
 import org.hello.reader.ui.components.StatusDot
 import org.hello.reader.ui.components.chipName
 import org.hello.reader.ui.theme.LocalHelloColors
@@ -111,6 +124,11 @@ fun SettingsScreen(
     val snackbars = remember { SnackbarHostState() }
     var showPrivacyPolicy by remember { mutableStateOf(false) }
     var showLicenses by remember { mutableStateOf(false) }
+    val context = LocalContext.current
+    var crashReport by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(Unit) {
+        crashReport = withContext(Dispatchers.IO) { CrashLog.read(context.filesDir) }
+    }
     var showWhatsNew by remember { mutableStateOf(false) }
     val uriHandler = LocalUriHandler.current
     val openLink: (String) -> Unit = { url ->
@@ -127,7 +145,6 @@ fun SettingsScreen(
         if (uri != null) viewModel.importBook(uri)
     }
 
-    val context = LocalContext.current
     LaunchedEffect(viewModel) {
         viewModel.importEvents.collect { event ->
             val message = when (event) {
@@ -143,213 +160,294 @@ fun SettingsScreen(
         contentWindowInsets = WindowInsets(0),
         snackbarHost = { SnackbarHost(snackbars) },
     ) { padding ->
-        Column(
-            Modifier
-                .fillMaxSize()
-                .padding(padding)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(Spacing.L),
-        ) {
-            ScreenTitle(stringResource(R.string.settings))
+        Box(Modifier.fillMaxSize()) {
+            Column(
+                Modifier
+                    .fillMaxSize()
+                    .padding(padding)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(Spacing.L),
+            ) {
+                ScreenTitle(stringResource(R.string.settings))
 
-            val profile = activeProfile
-            if (profile != null) {
-                ServerCard(
-                    profile = profile,
-                    profiles = profiles,
-                    onSwitch = viewModel::selectProfile,
-                    onAddServer = onAddServer,
-                    onDisconnect = viewModel::disconnectProfile,
-                )
-            } else {
-                NoServerCard(
-                    onAddServer = onAddServer,
-                    onScanQr = onScanQr,
-                    // A saved profile can be reactivated without retyping its address.
-                    savedProfiles = profiles,
-                    onResume = { viewModel.selectProfile(it.id) },
-                )
-            }
-
-            val defaultCustomDayName = stringResource(R.string.custom_day_theme_name)
-            val defaultCustomNightName = stringResource(R.string.custom_night_theme_name)
-
-            val lightThemes = remember(settings.hasCustomTheme, settings.customIsNight, settings.customThemeName, defaultCustomDayName) {
-                val list = ReaderThemePreset.entries
-                    .filter { !it.isNight && it != ReaderThemePreset.CUSTOM }
-                    .map { it.name to it.displayName }
-                    .toMutableList()
-                if (settings.hasCustomTheme && !settings.customIsNight) {
-                    list.add("CUSTOM" to settings.customThemeName.ifBlank { defaultCustomDayName })
-                }
-                list
-            }
-
-            val darkThemes = remember(settings.hasCustomTheme, settings.customIsNight, settings.customThemeName, defaultCustomNightName) {
-                val list = ReaderThemePreset.entries
-                    .filter { it.isNight && it != ReaderThemePreset.CUSTOM }
-                    .map { it.name to it.displayName }
-                    .toMutableList()
-                if (settings.hasCustomTheme && settings.customIsNight) {
-                    list.add("CUSTOM" to settings.customThemeName.ifBlank { defaultCustomNightName })
-                }
-                list
-            }
-
-            SettingsGroup(stringResource(R.string.appearance)) {
-                Spacer(Modifier.height(Spacing.M))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = Spacing.Gutter),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        stringResource(R.string.dark_mode),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurface,
+                val profile = activeProfile
+                if (profile != null) {
+                    ServerCard(
+                        profile = profile,
+                        profiles = profiles,
+                        onSwitch = viewModel::selectProfile,
+                        onAddServer = onAddServer,
+                        onDisconnect = viewModel::disconnectProfile,
                     )
-                    SegmentedPills(
-                        options = DarkModePreference.entries,
-                        selected = settings.darkModePreference,
-                        onSelect = { mode -> viewModel.updateSettings { it.copy(darkModePreference = mode) } },
-                    ) { mode, isSelected ->
-                        val label = when (mode) {
-                            DarkModePreference.LIGHT -> stringResource(R.string.dark_mode_light)
-                            DarkModePreference.DEVICE -> stringResource(R.string.dark_mode_device)
-                            DarkModePreference.DARK -> stringResource(R.string.dark_mode_dark)
+                    HomeAddressGroup(profile = profile, viewModel = viewModel)
+                    if (viewModel.needsInsecureConsent(profile)) {
+                        // SU8: lasting marker + revocable consent for an unencrypted public server.
+                        SettingsGroup(stringResource(R.string.insecure_http_marker)) {
+                            org.hello.reader.ui.components.SensitiveScreen(blockScreenshots = false)
+                            SettingsSwitchRow(
+                                title = stringResource(R.string.insecure_http_settings_title),
+                                supporting = stringResource(R.string.insecure_http_settings_hint),
+                                checked = viewModel.isInsecureConsented(profile),
+                                onCheckedChange = { viewModel.setInsecureConsent(profile, it) },
+                            )
                         }
-                        SegmentLabel(label, isSelected)
                     }
+                } else {
+                    NoServerCard(
+                        onAddServer = onAddServer,
+                        onScanQr = onScanQr,
+                        // A saved profile can be reactivated without retyping its address.
+                        savedProfiles = profiles,
+                        onResume = { viewModel.selectProfile(it.id) },
+                    )
                 }
-                Spacer(Modifier.height(Spacing.S))
-                SettingsDivider()
-                ThemePickerRow(
-                    title = stringResource(R.string.light_theme),
-                    selectedName = settings.selectedLightTheme,
-                    presets = lightThemes,
-                    onSelect = { key -> viewModel.selectLightTheme(key) },
-                )
-                SettingsDivider()
-                ThemePickerRow(
-                    title = stringResource(R.string.dark_theme),
-                    selectedName = settings.selectedDarkTheme,
-                    presets = darkThemes,
-                    onSelect = { key -> viewModel.selectDarkTheme(key) },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.manage_custom_themes),
-                    supporting = stringResource(R.string.manage_custom_themes_hint),
-                    value = if (settings.hasCustomTheme) settings.customThemeName.ifBlank { stringResource(R.string.theme_custom) } else null,
-                    leading = Icons.Outlined.Palette,
-                    onClick = onOpenThemeEditor,
-                )
-                SettingsDivider()
-                SettingsSwitchRow(
-                    title = stringResource(R.string.use_reader_theme_everywhere),
-                    supporting = if (settings.appUsesReaderTheme) null else stringResource(R.string.app_follows_system_theme),
-                    checked = settings.appUsesReaderTheme,
-                    onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(appUsesReaderTheme = enabled) } },
-                )
-            }
 
-            SettingsGroup(stringResource(R.string.reading_and_listening)) {
-                SettingsRow(
-                    title = stringResource(R.string.font_and_layout),
-                    supporting = stringResource(R.string.font_and_layout_hint),
-                    value = fontAndLayoutSummary(
-                        settings,
-                        pagesLabel = stringResource(R.string.layout_pages),
-                        scrollLabel = stringResource(R.string.layout_scroll),
-                        customFontLabel = stringResource(R.string.your_font),
-                    ),
-                )
-                SettingsDivider()
-                SpeedRow(
-                    speed = settings.playbackSpeed,
-                    onStep = viewModel::stepPlaybackSpeed,
-                )
-                SettingsDivider()
-                SettingsSwitchRow(
-                    title = stringResource(R.string.smart_rewind),
-                    supporting = stringResource(R.string.smart_rewind_hint),
-                    checked = settings.smartRewindEnabled,
-                    onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(smartRewindEnabled = enabled) } },
-                )
-                SettingsDivider()
-                SettingsSwitchRow(
-                    title = stringResource(R.string.keep_playing_after_app_close),
-                    supporting = stringResource(R.string.keep_playing_after_app_close_hint),
-                    checked = settings.keepPlayingAfterAppClose,
-                    onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(keepPlayingAfterAppClose = enabled) } },
-                )
-            }
+                val defaultCustomDayName = stringResource(R.string.custom_day_theme_name)
+                val defaultCustomNightName = stringResource(R.string.custom_night_theme_name)
 
-            SettingsGroup(stringResource(R.string.library)) {
-                SettingsRow(
-                    title = stringResource(if (importing > 0) R.string.importing else R.string.import_book),
-                    supporting = stringResource(R.string.import_formats),
-                    leading = Icons.Outlined.FileOpen,
-                    enabled = importing == 0,
-                    onClick = { filePicker.launch(ImportMimeTypes) },
-                    trailing = if (importing > 0) {
-                        { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
-                    } else {
-                        null
-                    },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.on_this_device),
-                    value = pluralStringResource(R.plurals.book_count, localCount, localCount),
-                )
-            }
+                val lightThemes = remember(settings.hasCustomTheme, settings.customIsNight, settings.customThemeName, defaultCustomDayName) {
+                    val list = ReaderThemePreset.entries
+                        .filter { !it.isNight && it != ReaderThemePreset.CUSTOM }
+                        .map { it.name to it.displayName }
+                        .toMutableList()
+                    if (settings.hasCustomTheme && !settings.customIsNight) {
+                        list.add("CUSTOM" to settings.customThemeName.ifBlank { defaultCustomDayName })
+                    }
+                    list
+                }
 
-            Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
-                HelloWordmark()
-            }
-            SettingsGroup(stringResource(R.string.about)) {
-                SettingsRow(title = stringResource(R.string.app_name), value = stringResource(R.string.version_name, BuildConfig.VERSION_NAME))
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.whats_new),
-                    supporting = stringResource(R.string.whats_new_subtitle),
-                    leading = Icons.Outlined.AutoAwesome,
-                    onClick = { showWhatsNew = true },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.community),
-                    supporting = stringResource(R.string.join_discord),
-                    leading = Icons.Outlined.Forum,
-                    onClick = { openLink(CommunityLinks.DISCORD_URL) },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.source_code),
-                    supporting = stringResource(R.string.source_code_hint),
-                    leading = Icons.Outlined.Code,
-                    onClick = { openLink(CommunityLinks.GITHUB_URL) },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.privacy_policy),
-                    supporting = stringResource(R.string.privacy_policy_hint),
-                    leading = Icons.Outlined.PrivacyTip,
-                    onClick = { showPrivacyPolicy = true },
-                )
-                SettingsDivider()
-                SettingsRow(
-                    title = stringResource(R.string.open_source_licenses),
-                    supporting = stringResource(R.string.open_source_licenses_hint),
-                    leading = Icons.Outlined.Gavel,
-                    onClick = { showLicenses = true },
-                )
-            }
+                val darkThemes = remember(settings.hasCustomTheme, settings.customIsNight, settings.customThemeName, defaultCustomNightName) {
+                    val list = ReaderThemePreset.entries
+                        .filter { it.isNight && it != ReaderThemePreset.CUSTOM }
+                        .map { it.name to it.displayName }
+                        .toMutableList()
+                    if (settings.hasCustomTheme && settings.customIsNight) {
+                        list.add("CUSTOM" to settings.customThemeName.ifBlank { defaultCustomNightName })
+                    }
+                    list
+                }
 
-            Spacer(Modifier.height(Spacing.L))
+                SettingsGroup(stringResource(R.string.appearance)) {
+                    Spacer(Modifier.height(Spacing.M))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = Spacing.Gutter),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            stringResource(R.string.dark_mode),
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurface,
+                        )
+                        SegmentedPills(
+                            options = DarkModePreference.entries,
+                            selected = settings.darkModePreference,
+                            onSelect = { mode -> viewModel.updateSettings { it.copy(darkModePreference = mode) } },
+                        ) { mode, isSelected ->
+                            val label = when (mode) {
+                                DarkModePreference.LIGHT -> stringResource(R.string.dark_mode_light)
+                                DarkModePreference.DEVICE -> stringResource(R.string.dark_mode_device)
+                                DarkModePreference.DARK -> stringResource(R.string.dark_mode_dark)
+                            }
+                            SegmentLabel(label, isSelected)
+                        }
+                    }
+                    Spacer(Modifier.height(Spacing.S))
+                    SettingsDivider()
+                    ThemePickerRow(
+                        title = stringResource(R.string.light_theme),
+                        selectedName = settings.selectedLightTheme,
+                        presets = lightThemes,
+                        onSelect = { key -> viewModel.selectLightTheme(key) },
+                    )
+                    SettingsDivider()
+                    ThemePickerRow(
+                        title = stringResource(R.string.dark_theme),
+                        selectedName = settings.selectedDarkTheme,
+                        presets = darkThemes,
+                        onSelect = { key -> viewModel.selectDarkTheme(key) },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.manage_custom_themes),
+                        supporting = stringResource(R.string.manage_custom_themes_hint),
+                        value = if (settings.hasCustomTheme) settings.customThemeName.ifBlank { stringResource(R.string.theme_custom) } else null,
+                        leading = Icons.Outlined.Palette,
+                        onClick = onOpenThemeEditor,
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.use_reader_theme_everywhere),
+                        supporting = if (settings.appUsesReaderTheme) null else stringResource(R.string.app_follows_system_theme),
+                        checked = settings.appUsesReaderTheme,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(appUsesReaderTheme = enabled) } },
+                    )
+                }
+
+                SettingsGroup(stringResource(R.string.reading_and_listening)) {
+                    SettingsRow(
+                        title = stringResource(R.string.font_and_layout),
+                        supporting = stringResource(R.string.font_and_layout_hint),
+                        value = fontAndLayoutSummary(
+                            settings,
+                            pagesLabel = stringResource(R.string.layout_pages),
+                            scrollLabel = stringResource(R.string.layout_scroll),
+                            customFontLabel = stringResource(R.string.your_font),
+                        ),
+                    )
+                    SettingsDivider()
+                    SpeedRow(
+                        speed = settings.playbackSpeed,
+                        onStep = viewModel::stepPlaybackSpeed,
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.smart_rewind),
+                        supporting = stringResource(R.string.smart_rewind_hint),
+                        checked = settings.smartRewindEnabled,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(smartRewindEnabled = enabled) } },
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.keep_playing_after_app_close),
+                        supporting = stringResource(R.string.keep_playing_after_app_close_hint),
+                        checked = settings.keepPlayingAfterAppClose,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(keepPlayingAfterAppClose = enabled) } },
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.setting_e_ink_mode),
+                        supporting = stringResource(R.string.setting_e_ink_mode_desc),
+                        checked = settings.eInkOptimized,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.withEInkOptimized(enabled) } },
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.setting_volume_buttons_turn_pages),
+                        checked = settings.volumeButtonsTurnPages,
+                        onCheckedChange = { enabled -> viewModel.updateSettings { it.copy(volumeButtonsTurnPages = enabled) } },
+                    )
+                    SettingsDivider()
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.comic_mode_guided),
+                        supporting = stringResource(R.string.comic_mode_guided_desc),
+                        checked = settings.comicReadingMode == ComicReadingMode.GUIDED_PANELS,
+                        onCheckedChange = { enabled ->
+                            viewModel.updateSettings {
+                                it.withComicReadingMode(
+                                    if (enabled) ComicReadingMode.GUIDED_PANELS else ComicReadingMode.PAGE,
+                                )
+                            }
+                        },
+                    )
+                }
+
+                SettingsGroup(stringResource(R.string.library)) {
+                    SettingsRow(
+                        title = stringResource(if (importing > 0) R.string.importing else R.string.import_book),
+                        supporting = stringResource(R.string.import_formats),
+                        leading = Icons.Outlined.FileOpen,
+                        enabled = importing == 0,
+                        onClick = { filePicker.launch(ImportMimeTypes) },
+                        trailing = if (importing > 0) {
+                            { CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp) }
+                        } else {
+                            null
+                        },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.on_this_device),
+                        value = pluralStringResource(R.plurals.book_count, localCount, localCount),
+                    )
+                }
+
+                Box(Modifier.fillMaxWidth().padding(top = 8.dp), contentAlignment = Alignment.Center) {
+                    HelloWordmark()
+                }
+                // SU11: one app-wide opt-in; off by default (progress syncs to your server anyway).
+                SettingsGroup(stringResource(R.string.backup_group)) {
+                    var includeLibrary by remember { mutableStateOf(org.hello.reader.core.backup.LibraryBackup.isEnabled(context)) }
+                    SettingsSwitchRow(
+                        title = stringResource(R.string.backup_include_library),
+                        supporting = stringResource(R.string.backup_include_library_hint),
+                        checked = includeLibrary,
+                        onCheckedChange = {
+                            includeLibrary = it
+                            org.hello.reader.core.backup.LibraryBackup.setEnabled(context, it)
+                        },
+                    )
+                }
+                SettingsGroup(stringResource(R.string.about)) {
+                    SettingsRow(title = stringResource(R.string.app_name), value = stringResource(R.string.version_name, BuildConfig.VERSION_NAME))
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.whats_new),
+                        supporting = stringResource(R.string.whats_new_subtitle),
+                        leading = Icons.Outlined.AutoAwesome,
+                        onClick = { showWhatsNew = true },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.community),
+                        supporting = stringResource(R.string.join_discord),
+                        leading = Icons.Outlined.Forum,
+                        onClick = { openLink(CommunityLinks.DISCORD_URL) },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.source_code),
+                        supporting = stringResource(R.string.source_code_hint),
+                        leading = Icons.Outlined.Code,
+                        onClick = { openLink(CommunityLinks.GITHUB_URL) },
+                    )
+                    crashReport?.let { report ->
+                        SettingsDivider()
+                        SettingsRow(
+                            title = stringResource(R.string.crash_share_title),
+                            supporting = stringResource(R.string.crash_share_hint),
+                            leading = Icons.Outlined.BugReport,
+                            onClick = {
+                                val send = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, context.getString(R.string.crash_share_subject))
+                                    putExtra(Intent.EXTRA_TEXT, report)
+                                }
+                                context.startActivity(Intent.createChooser(send, context.getString(R.string.crash_share_title)))
+                            },
+                        )
+                        SettingsDivider()
+                        SettingsRow(
+                            title = stringResource(R.string.crash_clear_title),
+                            leading = Icons.Outlined.DeleteOutline,
+                            onClick = {
+                                CrashLog.clear(context.filesDir)
+                                crashReport = null
+                            },
+                        )
+                    }
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.privacy_policy),
+                        supporting = stringResource(R.string.privacy_policy_hint),
+                        leading = Icons.Outlined.PrivacyTip,
+                        onClick = { showPrivacyPolicy = true },
+                    )
+                    SettingsDivider()
+                    SettingsRow(
+                        title = stringResource(R.string.open_source_licenses),
+                        supporting = stringResource(R.string.open_source_licenses_hint),
+                        leading = Icons.Outlined.Gavel,
+                        onClick = { showLicenses = true },
+                    )
+                }
+
+                Spacer(Modifier.height(Spacing.L))
+            }
+            // Keep scrolled content out from under the clock and status icons.
+            StatusBarScrim(Modifier.align(Alignment.TopCenter))
         }
 
         if (showPrivacyPolicy) {
@@ -559,4 +657,95 @@ private fun ThemePickerRow(
             }
         }
     }
+}
+
+/** SU9: optional home-network address for the active server. */
+@Composable
+private fun HomeAddressGroup(profile: org.hello.reader.core.model.ServerProfile, viewModel: SettingsViewModel) {
+    var editing by remember { mutableStateOf(false) }
+    SettingsGroup(stringResource(R.string.home_address_group)) {
+        SettingsRow(
+            title = stringResource(R.string.home_address_title),
+            supporting = profile.localUrl ?: stringResource(R.string.home_address_hint),
+            onClick = { editing = true },
+        )
+    }
+    if (editing) {
+        HomeAddressDialog(profile = profile, viewModel = viewModel, onDismiss = { editing = false })
+    }
+}
+
+@Composable
+private fun HomeAddressDialog(
+    profile: org.hello.reader.core.model.ServerProfile,
+    viewModel: SettingsViewModel,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var input by remember { mutableStateOf(profile.localUrl.orEmpty()) }
+    var risk by remember { mutableStateOf(profile.localHttpRiskAccepted) }
+    var busy by remember { mutableStateOf(false) }
+    var error by remember { mutableStateOf<SettingsViewModel.HomeAddressResult?>(null) }
+    val isHttp = input.trim().startsWith("http://") || !input.trim().contains("://")
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(R.string.home_address_title)) },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(Spacing.S)) {
+                // Consent controls ignore taps while another app draws over us.
+                org.hello.reader.ui.components.SensitiveScreen(blockScreenshots = false)
+                Text(stringResource(R.string.home_address_explain), style = MaterialTheme.typography.bodySmall)
+                OutlinedTextField(
+                    value = input,
+                    onValueChange = { input = it; error = null },
+                    singleLine = true,
+                    placeholder = { Text("http://192.168.1.10:8001") },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (isHttp) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Checkbox(checked = risk, onCheckedChange = { risk = it; error = null })
+                        Text(stringResource(R.string.home_address_http_risk), style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                error?.let {
+                    Text(
+                        stringResource(
+                            when (it) {
+                                SettingsViewModel.HomeAddressResult.NOT_HOME_NETWORK -> R.string.home_address_err_not_home
+                                SettingsViewModel.HomeAddressResult.NEEDS_RISK_ACCEPTANCE -> R.string.home_address_err_risk
+                                SettingsViewModel.HomeAddressResult.UNREACHABLE -> R.string.home_address_err_unreachable
+                                else -> R.string.home_address_err_invalid
+                            },
+                        ),
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                enabled = !busy,
+                onClick = {
+                    busy = true
+                    scope.launch {
+                        val result = viewModel.saveHomeAddress(profile, input, risk)
+                        busy = false
+                        if (result == SettingsViewModel.HomeAddressResult.SAVED) onDismiss() else error = result
+                    }
+                },
+            ) { Text(stringResource(R.string.save)) }
+        },
+        dismissButton = {
+            Row {
+                if (profile.localUrl != null) {
+                    TextButton(onClick = { viewModel.removeHomeAddress(profile); onDismiss() }) {
+                        Text(stringResource(R.string.home_address_remove))
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            }
+        },
+    )
 }

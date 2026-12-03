@@ -6,6 +6,7 @@ import android.net.Uri
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -17,6 +18,7 @@ import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
 import org.hello.reader.core.model.SyncCheckpoint
+import org.hello.reader.core.util.CoverUriPolicy
 
 data class PreparedLibraryPlayback(
     val book: Book,
@@ -56,19 +58,36 @@ object LibraryPlaybackStarter {
             audioDownload?.localPath ?: book.localAudioPath?.takeIf { !it.endsWith(".epub", ignoreCase = true) }
         }
 
-        val content = BookContentLoader.loadBookContent(book, resolvedTextPath, resolvedAudioPath)
-            ?: return@withContext null
+        val content = try {
+            kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                BookContentLoader.loadBookContent(book, resolvedTextPath, resolvedAudioPath, cacheDir = context.cacheDir)
+            }
+        } catch (e: org.hello.reader.core.util.InsufficientSpaceException) {
+            // Widget, notification and car have nowhere to explain it; opening the book does.
+            org.hello.reader.core.util.AppLog.w("LibraryPlaybackStarter", "No space to unpack the book", e)
+            null
+        } catch (e: org.hello.reader.core.util.BookContentException) {
+            org.hello.reader.core.util.AppLog.w("LibraryPlaybackStarter", "The book can't be opened", e)
+            null
+        } ?: return@withContext null
 
         if (content.audioTracks.isEmpty()) return@withContext null
 
         val localCheckpoint = container.database.syncCheckpointDao().getCheckpoint(bookId, book.serverId, book.userId)?.toDomain()
         val remoteCheckpoint = withTimeoutOrNull(3000L) {
-            runCatching { container.bookRepository.syncBookPosition(bookId).getOrNull() }.getOrNull()
+            try {
+                container.bookRepository.syncBookPosition(bookId).getOrNull()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
         }
         val effectiveCheckpoint = remoteCheckpoint ?: localCheckpoint
         val startPosMs = BookContentLoader.resolveCheckpointAudioPosition(effectiveCheckpoint, content)
 
-        val coverUri = MediaLibraryTreeBuilder.ensureCoverCached(context, book.id, book.coverUrl)
+        val rawCoverUri = MediaLibraryTreeBuilder.ensureCoverCached(context, book.id, book.coverUrl)
+        val coverUri = rawCoverUri?.takeIf { CoverUriPolicy.isAllowed(it, context) }
         if (coverUri != null && coverUri.scheme == "content") {
             MediaLibraryTreeBuilder.grantCoverUriPermission(context, coverUri, MediaLibraryTreeBuilder.ANDROID_AUTO_PACKAGE)
             if (callingPackage != null) {

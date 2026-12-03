@@ -280,7 +280,7 @@ class FakeBookDao : BookDao {
                         language = language,
                         publisher = publisher,
                         isbn = isbn,
-                        rating = rating,
+                        rating = if (it.ratingDirty) it.rating else rating,
                         externalRatings = externalRatings,
                     )
                 } else {
@@ -295,17 +295,27 @@ class FakeBookDao : BookDao {
         serverId: String,
         userId: String,
         rating: Float?,
+        dirty: Boolean,
     ) {
         state.update { current ->
             current.map {
                 if (it.id == bookId && ((it.serverId == serverId && it.userId == userId) || it.serverId == "local")) {
-                    it.copy(rating = rating)
+                    it.copy(rating = rating, ratingDirty = dirty)
                 } else {
                     it
                 }
             }
         }
     }
+
+    override suspend fun markRatingSynced(bookId: String, serverId: String, userId: String) {
+        state.update { current ->
+            current.map { if (it.id == bookId && it.serverId == serverId && it.userId == userId) it.copy(ratingDirty = false) else it }
+        }
+    }
+
+    override suspend fun getDirtyRatings(serverId: String, userId: String): List<BookEntity> =
+        state.value.filter { it.ratingDirty && it.serverId == serverId && it.userId == userId }
 }
 
 class FakeSyncCheckpointDao : SyncCheckpointDao {

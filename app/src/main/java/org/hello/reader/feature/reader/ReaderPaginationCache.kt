@@ -1,5 +1,6 @@
 package org.hello.reader.feature.reader
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -40,6 +41,7 @@ data class PaginationCacheParams(
     val textAlign: String,
     val hyphens: String,
     val lineBreak: String,
+    val localeTags: String = "default",
     val appVersionCode: Long = 1L,
     val buildFingerprint: String = "default",
 )
@@ -59,7 +61,7 @@ data class PaginationCacheParams(
  */
 object ReaderPaginationCache {
 
-    const val CACHE_VERSION = 2
+    const val CACHE_VERSION = 6
     const val PREFIX_PAGES = "pages_"
     private const val MAGIC = 0x50414745 // "PAGE"
     const val MAX_CACHE_FILES = ReaderCacheUtils.MAX_CACHE_FILES
@@ -73,6 +75,17 @@ object ReaderPaginationCache {
             digest.update(0.toByte())
             digest.update(sentence.text.toByteArray(Charsets.UTF_8))
             digest.update(0.toByte())
+            if (!sentence.footnoteText.isNullOrBlank()) digest.update(1.toByte()) // its button takes height
+            if (sentence.hasImage) {
+                digest.update(sentence.imagePath.orEmpty().toByteArray(Charsets.UTF_8))
+                digest.update(0.toByte())
+                digest.update((sentence.imageWidth ?: 0).toString().toByteArray(Charsets.UTF_8))
+                digest.update(0.toByte())
+                digest.update((sentence.imageHeight ?: 0).toString().toByteArray(Charsets.UTF_8))
+                digest.update(0.toByte())
+                digest.update((if (sentence.isFullPageImage) "1" else "0").toByteArray(Charsets.UTF_8))
+                digest.update(0.toByte())
+            }
         }
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
@@ -95,8 +108,10 @@ object ReaderPaginationCache {
             append("align=").append(params.textAlign).append(';')
             append("hyphens=").append(params.hyphens).append(';')
             append("lb=").append(params.lineBreak).append(';')
+            append("locale=").append(params.localeTags).append(';')
             append("vCode=").append(params.appVersionCode).append(';')
             append("bFp=").append(params.buildFingerprint).append(';')
+            // No CACHE_VERSION bump needed: the key naturally changes with the addition of locale.
             append("v=").append(CACHE_VERSION)
         }
         return ReaderCacheUtils.sha256(raw)
@@ -142,13 +157,16 @@ object ReaderPaginationCache {
         key: String,
         pages: List<ReaderPage>,
         sentences: List<ReaderSentenceItem>,
-        scope: CoroutineScope = CoroutineScope(Dispatchers.IO),
+        scope: CoroutineScope = ReaderCacheUtils.writeScope,
     ): Job? {
         val resolved = resolveCacheDir(cacheDir) ?: return null
         return scope.launch {
-            runCatching {
+            try {
                 save(resolved, key, pages, sentences)
                 evictOldFiles(resolved, maxFiles = MAX_CACHE_FILES)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
     }

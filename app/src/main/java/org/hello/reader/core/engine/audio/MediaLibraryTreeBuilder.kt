@@ -11,13 +11,17 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.util.UnstableApi
 import java.io.File
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.hello.reader.BuildConfig
 import org.hello.reader.R
+import org.hello.reader.core.data.CoverStore
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
+import org.hello.reader.core.util.CoverUriPolicy
 
 /**
  * Pure helper for building the Media3 [androidx.media3.session.MediaLibraryService] browse tree
@@ -41,8 +45,6 @@ object MediaLibraryTreeBuilder {
     const val FILE_PROVIDER_AUTHORITY = "${BuildConfig.APPLICATION_ID}.fileprovider"
     const val ANDROID_AUTO_PACKAGE = "com.google.android.projection.gearhead"
     const val MAX_RECENT_ITEMS = 25
-
-    private val COVER_EXTENSIONS = listOf("jpg", "png", "webp", "jpeg")
 
     /**
      * Checks if a book is eligible for audio listening in Android Auto / media browse.
@@ -78,17 +80,17 @@ object MediaLibraryTreeBuilder {
      * no local cover exists. HTTPS URLs are avoided for Android Auto compatibility.
      */
     fun resolveCoverUri(context: Context, bookId: String, coverUrl: String? = null): Uri? {
-        val coversDir = File(context.filesDir, "covers")
-        for (ext in COVER_EXTENSIONS) {
-            val file = File(coversDir, "$bookId.$ext")
-            if (file.isFile && file.length() > 0L) {
-                return runCatching {
-                    FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, file)
-                }.getOrNull()
-            }
+        val file = CoverStore.findCover(context, bookId)
+        if (file != null) {
+            val contentUri = runCatching {
+                FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, file)
+            }.getOrNull()
+            if (contentUri != null) return contentUri
         }
         if (coverUrl != null && (coverUrl.startsWith("content://") || coverUrl.startsWith("file://"))) {
-            return runCatching { coverUrl.toUri() }.getOrNull()
+            if (CoverUriPolicy.isAllowed(coverUrl, context)) {
+                return runCatching { coverUrl.toUri() }.getOrNull()
+            }
         }
         return null
     }
@@ -97,41 +99,49 @@ object MediaLibraryTreeBuilder {
      * Ensures cover artwork is cached locally on disk in filesDir/covers/ so it can be served
      * securely via FileProvider content URIs to Android Auto without HTTPS auth issues.
      */
-    suspend fun ensureCoverCached(context: Context, bookId: String, coverUrl: String?): Uri? {
+    suspend fun ensureCoverCached(
+        context: Context,
+        bookId: String,
+        coverUrl: String?,
+        imageLoader: coil.ImageLoader? = null,
+    ): Uri? {
         val existing = resolveCoverUri(context, bookId, coverUrl)
         if (existing != null) return existing
-        if (coverUrl.isNullOrBlank() || (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://"))) {
+        if (coverUrl.isNullOrBlank() || (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://")) ||
+            !CoverUriPolicy.isAllowed(coverUrl, context)
+        ) {
             return null
         }
-        return runCatching {
-            val imageLoader = context.imageLoader
+        return try {
+            val loader = imageLoader ?: context.imageLoader
             val request = coil.request.ImageRequest.Builder(context)
                 .data(coverUrl)
                 .size(320, 480)
                 .allowHardware(false)
                 .build()
-            val result = imageLoader.execute(request)
+            val result = loader.execute(request)
             if (result is coil.request.SuccessResult) {
                 val bitmap = (result.drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
                 if (bitmap != null) {
-                    val coversDir = File(context.filesDir, "covers")
-                    if (!coversDir.exists()) coversDir.mkdirs()
-                    val targetFile = File(coversDir, "$bookId.jpg")
-                    targetFile.outputStream().use { out ->
-                        bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 90, out)
-                    }
-                    FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, targetFile)
+                    val targetFile = CoverStore.writeJpeg(context, bookId, bitmap, quality = 90)
+                    if (targetFile != null) {
+                        FileProvider.getUriForFile(context, FILE_PROVIDER_AUTHORITY, targetFile)
+                    } else null
                 } else null
             } else null
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
     }
 
     /**
      * Grants read URI permission on [uri] to [targetPackage] in a safe [runCatching] block.
-     * Only content URIs require and accept permission grants.
+     * Only content URIs that satisfy [CoverUriPolicy] require and accept permission grants.
      */
     fun grantCoverUriPermission(context: Context, uri: Uri, targetPackage: String) {
-        if (uri.scheme == "content") {
+        if (uri.scheme == "content" && CoverUriPolicy.isAllowed(uri, context)) {
             runCatching {
                 context.grantUriPermission(targetPackage, uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
@@ -151,11 +161,14 @@ object MediaLibraryTreeBuilder {
         bookId: String,
         coverUrl: String?,
         timeoutMs: Long = 2000L,
-    ): Uri? = withContext(Dispatchers.IO) {
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Uri? = withContext(ioDispatcher) {
         val resolved = withTimeoutOrNull(timeoutMs) {
             resolveCoverUri(context, bookId, coverUrl) ?: ensureCoverCached(context, bookId, coverUrl)
         }
-        val safeUri = if (resolved != null && resolved.scheme != "http" && resolved.scheme != "https") {
+        val safeUri = if (resolved != null && resolved.scheme != "http" && resolved.scheme != "https" &&
+            CoverUriPolicy.isAllowed(resolved, context)
+        ) {
             resolved
         } else {
             null
@@ -164,6 +177,32 @@ object MediaLibraryTreeBuilder {
             grantCoverUriPermission(context, safeUri, ANDROID_AUTO_PACKAGE)
         }
         safeUri
+    }
+
+    /**
+     * Resolves a local content or file URI for playback artwork without touching the network.
+     *
+     * Only checks local storage via [resolveCoverUri]. Automatically grants read URI permission
+     * to Android Auto ([ANDROID_AUTO_PACKAGE]) when a content URI is returned.
+     * Returns null if no local cover file exists or if the URI is HTTP(S).
+     */
+    fun resolveLocalPlaybackArtworkUri(
+        context: Context,
+        bookId: String,
+        coverUrl: String?,
+    ): Uri? {
+        val resolved = resolveCoverUri(context, bookId, coverUrl)
+        val safeUri = if (resolved != null && resolved.scheme != "http" && resolved.scheme != "https" &&
+            CoverUriPolicy.isAllowed(resolved, context)
+        ) {
+            resolved
+        } else {
+            null
+        }
+        if (safeUri != null && safeUri.scheme == "content") {
+            grantCoverUriPermission(context, safeUri, ANDROID_AUTO_PACKAGE)
+        }
+        return safeUri
     }
 
     /**

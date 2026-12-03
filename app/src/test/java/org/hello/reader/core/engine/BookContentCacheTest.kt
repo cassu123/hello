@@ -1,9 +1,18 @@
 package org.hello.reader.core.engine
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.job
+import kotlinx.coroutines.test.runTest
 import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.engine.smil.EpubSentenceSegment
 import org.hello.reader.core.engine.smil.ExtractedEpubContent
 import org.hello.reader.core.engine.smil.SmilParNode
+import org.hello.reader.core.util.ReaderCacheUtils
+import org.hello.reader.regression.SettledTemporaryFolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -12,7 +21,6 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -20,12 +28,13 @@ import java.io.File
 class BookContentCacheTest {
 
     @get:Rule
-    val tempFolder = TemporaryFolder()
+    val tempFolder = SettledTemporaryFolder()
 
     @Test
     fun serializationRoundTrip_preservesAllContent() {
         val audioFile1 = tempFolder.newFile("track1.mp3").apply { writeText("audio content 1") }
         val audioFile2 = tempFolder.newFile("track2.mp3").apply { writeText("audio content 2 longer") }
+        val comicImage = tempFolder.newFile("page01.png").apply { writeText("png-image-bytes") }
 
         val original = ExtractedEpubContent(
             smilNodes = listOf(
@@ -43,6 +52,8 @@ class BookContentCacheTest {
                     isChapterStart = true,
                     chapterTitle = "Chapter One",
                     rawHtmlId = "h1_1",
+                    footnoteText = "Footnote explanation here.",
+                    footnoteLabel = "1",
                 ),
                 EpubSentenceSegment(
                     elementId = "p_2",
@@ -55,6 +66,21 @@ class BookContentCacheTest {
                     chapterTitle = null,
                     rawHtmlId = null,
                 ),
+                EpubSentenceSegment(
+                    elementId = "img_1",
+                    textHref = "text/page01.xhtml",
+                    text = "",
+                    audioSrc = "",
+                    clipBeginMs = 0L,
+                    clipEndMs = 0L,
+                    isChapterStart = true,
+                    chapterTitle = "Comic Page 1",
+                    imageFile = comicImage,
+                    imageWidth = 800,
+                    imageHeight = 1200,
+                    isFullPageImage = true,
+                    imageAlt = "Splash page",
+                ),
             ),
             extractedAudioFile = audioFile1,
             tocTitles = mapOf("text/ch1.xhtml" to "Chapter 1", "text/ch2.xhtml" to "Chapter 2"),
@@ -62,17 +88,26 @@ class BookContentCacheTest {
                 AudioTrackItem(file = audioFile1, audioSrc = "audio/1.mp3", startOffsetMs = 0L, durationMs = 10000L),
                 AudioTrackItem(file = audioFile2, audioSrc = "audio/2.mp3", startOffsetMs = 10000L, durationMs = 12000L),
             ),
+            isFixedLayoutOrComic = true,
+            pageProgressionDirection = "rtl",
         )
 
         val bos = ByteArrayOutputStream()
         BookContentCache.serialize(original, bos)
         val bis = ByteArrayInputStream(bos.toByteArray())
-        val restored = BookContentCache.deserialize(bis)
-
-        assertNotNull(restored)
-        assertEquals(original.smilNodes, restored!!.smilNodes)
+        val restored = checkNotNull(BookContentCache.deserialize(bis))
+        assertEquals(original.smilNodes, restored.smilNodes)
         assertEquals(original.sentences, restored.sentences)
         assertEquals(original.tocTitles, restored.tocTitles)
+        assertEquals(original.isFixedLayoutOrComic, restored.isFixedLayoutOrComic)
+        assertEquals(original.pageProgressionDirection, restored.pageProgressionDirection)
+        assertEquals(comicImage.absolutePath, restored.sentences[2].imageFile?.absolutePath)
+        assertEquals(800, restored.sentences[2].imageWidth)
+        assertEquals(1200, restored.sentences[2].imageHeight)
+        assertTrue(restored.sentences[2].isFullPageImage)
+        assertEquals("Splash page", restored.sentences[2].imageAlt)
+        assertEquals("Footnote explanation here.", restored.sentences[0].footnoteText)
+        assertEquals("1", restored.sentences[0].footnoteLabel)
         assertEquals(original.extractedAudioFile?.absolutePath, restored.extractedAudioFile?.absolutePath)
         assertEquals(original.audioTracks.size, restored.audioTracks.size)
         for (i in original.audioTracks.indices) {
@@ -152,6 +187,43 @@ class BookContentCacheTest {
 
         val restored = BookContentCache.deserialize(ByteArrayInputStream(bos.toByteArray()))
         assertNull("Modified audio track size must trigger cache miss (return null)", restored)
+    }
+
+    @Test
+    fun staleImageFile_treatedAsCacheMissWhenMissingOrModified() {
+        val imageFile = tempFolder.newFile("comic_panel.png").apply { writeText("original-image-bytes") }
+        val content = ExtractedEpubContent(
+            smilNodes = emptyList(),
+            sentences = listOf(
+                EpubSentenceSegment(
+                    elementId = "img_1",
+                    textHref = "comic.xhtml",
+                    text = "",
+                    audioSrc = "",
+                    clipBeginMs = 0L,
+                    clipEndMs = 0L,
+                    imageFile = imageFile,
+                    imageWidth = 800,
+                    imageHeight = 1200,
+                    isFullPageImage = true,
+                ),
+            ),
+        )
+
+        val bos = ByteArrayOutputStream()
+        BookContentCache.serialize(content, bos)
+        val cachedBytes = bos.toByteArray()
+
+        // Valid while file matches size
+        assertNotNull(BookContentCache.deserialize(ByteArrayInputStream(cachedBytes)))
+
+        // Modified size -> cache miss
+        imageFile.writeText("different-length-image-bytes-here")
+        assertNull("Modified image file size must trigger cache miss", BookContentCache.deserialize(ByteArrayInputStream(cachedBytes)))
+
+        // Deleted file -> cache miss
+        imageFile.delete()
+        assertNull("Missing image file must trigger cache miss", BookContentCache.deserialize(ByteArrayInputStream(cachedBytes)))
     }
 
     @Test
@@ -276,5 +348,39 @@ class BookContentCacheTest {
         assertTrue("Touched content_key_2.bin must survive eviction", touchedFile.exists())
         assertFalse("Old untouched content_key_1.bin must be evicted", File(cacheDir, "content_key_1.bin").exists())
         assertFalse("Old untouched content_key_3.bin must be evicted", File(cacheDir, "content_key_3.bin").exists())
+    }
+
+    @Test
+    fun saveAsync_usesReaderCacheUtilsWriteScopeByDefault() = runTest {
+        val cacheDir = tempFolder.newFolder("reader-cache")
+        val epubFile = tempFolder.newFile("dummy.epub").apply { writeText("dummy epub") }
+        val content = ExtractedEpubContent(emptyList(), emptyList())
+        val originalScope = ReaderCacheUtils.writeScope
+        var writeScopeDispatched = false
+        val trackingDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                writeScopeDispatched = true
+                Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        val testScope = CoroutineScope(SupervisorJob() + trackingDispatcher)
+        try {
+            ReaderCacheUtils.writeScope = testScope
+            val job = BookContentCache.saveAsync(
+                cacheDir = cacheDir,
+                epubFile = epubFile,
+                content = content,
+            )
+            val nonNullJob = checkNotNull(job) { "saveAsync should return a non-null Job" }
+            nonNullJob.join()
+            assertTrue(
+                "saveAsync without explicit scope must dispatch onto ReaderCacheUtils.writeScope",
+                writeScopeDispatched,
+            )
+            val files = checkNotNull(cacheDir.listFiles { f -> f.name.startsWith(BookContentCache.PREFIX_CONTENT) })
+            assertEquals("Cache file must be created on disk", 1, files.size)
+        } finally {
+            ReaderCacheUtils.writeScope = originalScope
+        }
     }
 }

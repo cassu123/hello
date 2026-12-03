@@ -18,6 +18,20 @@ data class ServerProfile(
     val isActive: Boolean = false,
     val createdAt: Long = System.currentTimeMillis(),
     val lastUsedAt: Long = System.currentTimeMillis(),
+    /**
+     * SU8: app major version at which the user consented to an unencrypted (plain http, public
+     * address) connection. Null = no consent. Only meaningful for profiles that need consent.
+     */
+    val insecureHttpAckMajor: Int? = null,
+    /**
+     * SU9: optional home-network address (e.g. http://192.168.1.10:8001). Used only on unmetered
+     * Wi-Fi, when it's a home address and its status check matches [localFingerprint].
+     */
+    val localUrl: String? = null,
+    /** SU9: "version|features" reported by [localUrl] when it was set up (a liveness check, not identity). */
+    val localFingerprint: String? = null,
+    /** SU9: the user explicitly accepted that a plain-http home address trusts the home network. */
+    val localHttpRiskAccepted: Boolean = false,
 ) {
     init {
         require(baseUrl.startsWith("http://") || baseUrl.startsWith("https://")) {

@@ -57,13 +57,20 @@ interface SecurityVault {
  * Construction reads from [prefs]: create this off the main thread.
  */
 class SecurityVaultImpl(
-    private val prefs: SharedPreferences,
+    private val storage: VaultStorage,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : SecurityVault {
 
-    /** Production wiring: Keystore-backed `EncryptedSharedPreferences` via [EncryptedProfileStore]. */
-    constructor(context: Context) : this(EncryptedProfileStore.open(context))
+    /** Test/legacy wiring over plain SharedPreferences. */
+    constructor(
+        prefs: SharedPreferences,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+        clock: () -> Long = System::currentTimeMillis,
+    ) : this(PrefsVaultStorage(prefs), ioDispatcher, clock)
+
+    /** Production wiring (SU10): Tink + Android Keystore, migrating the old store on first run. */
+    constructor(context: Context) : this(VaultMigration.openStorage(context))
 
     // encodeDefaults: ServerProfile's timestamp defaults are evaluated at decode time,
     // so an omitted field would silently be replaced with "now" on the next load.
@@ -130,9 +137,7 @@ class SecurityVaultImpl(
         withContext(ioDispatcher) {
             writeLock.withLock {
                 val updated = transform(_profiles.value)
-                val written = prefs.edit()
-                    .putString(KEY_PROFILES, json.encodeToString(PROFILE_LIST, updated))
-                    .commit()
+                val written = storage.write(json.encodeToString(PROFILE_LIST, updated))
                 if (!written) throw IOException("Failed to persist server profiles")
                 _profiles.value = updated
                 _activeProfile.value = selectActive(updated)
@@ -141,7 +146,11 @@ class SecurityVaultImpl(
     }
 
     private fun readFromDisk(): List<ServerProfile> {
-        val serialized = prefs.getString(KEY_PROFILES, null) ?: return emptyList()
+        val serialized = try {
+            storage.read()
+        } catch (_: Exception) {
+            null // undecryptable: treated as empty, so the user signs in again
+        } ?: return emptyList()
         return try {
             json.decodeFromString(PROFILE_LIST, serialized)
         } catch (e: SerializationException) {
@@ -163,7 +172,6 @@ class SecurityVaultImpl(
         profiles.firstOrNull { it.isActive }
 
     private companion object {
-        const val KEY_PROFILES = "vault_server_profiles"
         val PROFILE_LIST = ListSerializer(ServerProfile.serializer())
     }
 }

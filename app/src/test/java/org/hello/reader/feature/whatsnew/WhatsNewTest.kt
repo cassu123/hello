@@ -105,15 +105,79 @@ class WhatsNewTest {
         // versionCode 2 has no direct notes, so the Settings row must show the newest entry
         val entry = WhatsNewRepository.getNotesForDisplay(2)
         assertNotNull("Settings row must fall back to newest entry when currentCode has no notes", entry)
-        assertEquals(3, entry?.versionCode)
-        assertEquals("1.1.3", entry?.versionName)
+        assertEquals(11, entry?.versionCode)
+        assertEquals("1.8.2", entry?.versionName)
     }
 
     @Test
     fun getNotesForDisplay_withFutureUnknownVersion_fallsBackToNewestEntry() {
         val entry = WhatsNewRepository.getNotesForDisplay(999)
         assertNotNull(entry)
-        assertEquals(3, entry?.versionCode)
+        assertEquals(11, entry?.versionCode)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion11_returnsGuidedPanelsV2NotesFor182() {
+        val entry = WhatsNewRepository.getNotesForDisplay(11)
+        assertNotNull(entry)
+        assertEquals(11, entry?.versionCode)
+        assertEquals("1.8.2", entry?.versionName)
+        assertEquals(4, entry?.items?.size)
+        assertEquals(WhatsNewTag.NEW, entry?.items?.first()?.tag)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion10_returnsGuidedPanelsAndFixesFor181() {
+        val entry = WhatsNewRepository.getNotesForDisplay(10)
+        assertEquals(10, entry?.versionCode)
+        assertEquals("1.8.1", entry?.versionName)
+        assertEquals(5, entry?.items?.size)
+        assertEquals(WhatsNewTag.NEW, entry?.items?.first()?.tag)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion4_returnsFourItemsFor114() {
+        val entry = WhatsNewRepository.getNotesForDisplay(4)
+        assertNotNull(entry)
+        assertEquals(4, entry?.versionCode)
+        assertEquals("1.1.4", entry?.versionName)
+        assertEquals(4, entry?.items?.size)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion5_returnsFiveItemsFor115() {
+        val entry = WhatsNewRepository.getNotesForDisplay(5)
+        assertNotNull(entry)
+        assertEquals(5, entry?.versionCode)
+        assertEquals("1.1.5", entry?.versionName)
+        assertEquals(5, entry?.items?.size)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion6_returnsFiveItemsFor116() {
+        val entry = WhatsNewRepository.getNotesForDisplay(6)
+        assertNotNull(entry)
+        assertEquals(6, entry?.versionCode)
+        assertEquals("1.1.6", entry?.versionName)
+        assertEquals(5, entry?.items?.size)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion7_returnsSixItemsFor160() {
+        val entry = WhatsNewRepository.getNotesForDisplay(7)
+        assertNotNull(entry)
+        assertEquals(7, entry?.versionCode)
+        assertEquals("1.6.0", entry?.versionName)
+        assertEquals(6, entry?.items?.size)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion8_returnsFiveItemsFor170() {
+        val entry = WhatsNewRepository.getNotesForDisplay(8)
+        assertNotNull(entry)
+        assertEquals(8, entry?.versionCode)
+        assertEquals("1.7.0", entry?.versionName)
+        assertEquals(5, entry?.items?.size)
     }
 
     // --- Storage Round Trip Tests ---

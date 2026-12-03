@@ -50,6 +50,7 @@ import org.hello.reader.core.model.AnnotationType
 import org.hello.reader.core.model.BookAnnotation
 import org.hello.reader.feature.library.CoverImage
 import org.hello.reader.ui.components.ScreenTitle
+import org.hello.reader.ui.components.StatusBarScrim
 import org.hello.reader.ui.components.SegmentLabel
 import org.hello.reader.ui.components.SegmentedPills
 import org.hello.reader.ui.theme.Literata
@@ -69,40 +70,44 @@ fun NotebookScreen(
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
 
-    LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Spacing.L)) {
-        item(key = "title") { ScreenTitle(stringResource(R.string.notebook)) }
-        item(key = "filter") {
-            SegmentedPills(
-                options = NotebookFilter.entries,
-                selected = state.filter,
-                onSelect = viewModel::setFilter,
-                height = 40.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = Spacing.Gutter, vertical = Spacing.XS),
-            ) { option, selected -> SegmentLabel(stringResource(option.labelRes), selected) }
-        }
-        when {
-            state.isLoading -> item(key = "loading") {
-                Box(Modifier.fillMaxWidth().padding(top = 96.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+    Box(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = Spacing.L)) {
+            item(key = "title") { ScreenTitle(stringResource(R.string.notebook)) }
+            item(key = "filter") {
+                SegmentedPills(
+                    options = NotebookFilter.entries,
+                    selected = state.filter,
+                    onSelect = viewModel::setFilter,
+                    height = 40.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = Spacing.Gutter, vertical = Spacing.XS),
+                ) { option, selected -> SegmentLabel(stringResource(option.labelRes), selected) }
             }
-            state.sections.isEmpty() -> item(key = "empty") {
-                EmptyNotebook(hasAny = state.totalCount > 0)
-            }
-            else -> state.sections.forEach { section ->
-                val openBookAction = if (section.book != null) ({ onOpenBook(section.bookId) }) else null
-                item(key = "book:${section.bookId}") {
-                    BookHeader(section, onOpen = openBookAction)
+            when {
+                state.isLoading -> item(key = "loading") {
+                    Box(Modifier.fillMaxWidth().padding(top = 96.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
                 }
-                items(section.entries, key = { it.id }) { entry ->
-                    EntryRow(
-                        entry = entry,
-                        onOpen = openBookAction,
-                        onDelete = { viewModel.delete(entry) },
-                    )
+                state.sections.isEmpty() -> item(key = "empty") {
+                    EmptyNotebook(hasAny = state.totalCount > 0)
+                }
+                else -> state.sections.forEach { section ->
+                    val openBookAction = if (section.book != null) ({ onOpenBook(section.bookId) }) else null
+                    item(key = "book:${section.bookId}") {
+                        BookHeader(section, onOpen = openBookAction)
+                    }
+                    items(section.entries, key = { it.id }) { entry ->
+                        EntryRow(
+                            entry = entry,
+                            onOpen = openBookAction,
+                            onDelete = { viewModel.delete(entry) },
+                        )
+                    }
                 }
             }
         }
+        // Keep scrolled content out from under the clock and status icons.
+        StatusBarScrim(Modifier.align(Alignment.TopCenter))
     }
 }
 

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -73,6 +74,7 @@ import kotlinx.coroutines.launch
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.isLocal
+import org.hello.reader.ui.components.StatusBarScrim
 import org.hello.reader.ui.components.ScreenTitle
 import org.hello.reader.ui.theme.Spacing
 import androidx.annotation.StringRes
@@ -116,7 +118,12 @@ fun LibraryScreen(
         viewModel.clearSelection()
     }
 
-    LibrarySnackbarEffects(viewModel, state.refreshError, snackbar)
+    LibrarySnackbarEffects(
+        viewModel = viewModel,
+        refreshError = state.refreshError,
+        snackbar = snackbar,
+        refreshAppError = state.refreshAppError,
+    )
 
     Box(Modifier.fillMaxSize()) {
         PullToRefreshBox(
@@ -139,6 +146,7 @@ fun LibraryScreen(
                                 Row(
                                     Modifier
                                         .fillMaxWidth()
+                                        .statusBarsPadding()
                                         .padding(horizontal = Spacing.Gutter, vertical = Spacing.S),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(Spacing.S),
@@ -331,6 +339,8 @@ fun LibraryScreen(
                 }
             }
         }
+        // Keep scrolled content out from under the clock and status icons.
+        StatusBarScrim(Modifier.align(Alignment.TopCenter))
         bookForFormatDownload?.let { target ->
             DownloadFormatSheet(
                 book = target,

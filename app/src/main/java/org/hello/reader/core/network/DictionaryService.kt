@@ -111,7 +111,7 @@ class DictionaryService(
         } catch (e: CancellationException) {
             throw e
         } catch (e: IOException) {
-            DictionaryResult.NetworkError(e.message ?: "Unable to connect to dictionary service.")
+            DictionaryResult.NetworkError("Unable to connect to dictionary service.")
         } catch (e: Exception) {
             DictionaryResult.NetworkError("Failed to parse dictionary response.")
         }

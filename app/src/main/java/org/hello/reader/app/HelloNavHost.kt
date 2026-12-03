@@ -41,6 +41,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -124,6 +125,7 @@ data class CollectionDetailRoute(
 data class ReaderRoute(
     val bookId: String,
     val openAudioPlayer: Boolean = false,
+    val openForReading: Boolean = false,
 )
 
 /** The four bottom-bar destinations. */
@@ -219,8 +221,9 @@ fun HelloNavHost(
         ) {
             composable<HomeRoute> {
                 HomeScreen(
-                    onOpenBook = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = false)) },
+                    onOpenBook = { book -> navController.navigate(ReaderRoute(book.id, openForReading = true)) },
                     onOpenAudio = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = true)) },
+                    onResumeBook = { book -> navController.navigate(ReaderRoute(book.id)) },
                     onOpenDetails = { book -> navController.navigate(BookDetailRoute(book.id)) },
                     onSeeAll = { navController.switchTab(LibraryRoute) },
                     onAddServer = { navController.navigate(ServerUrlRoute) },
@@ -233,7 +236,7 @@ fun HelloNavHost(
             composable<LibraryRoute> {
                 LibraryScreen(
                     onOpenDetails = { book -> navController.navigate(BookDetailRoute(book.id)) },
-                    onOpenBook = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = false)) },
+                    onOpenBook = { book -> navController.navigate(ReaderRoute(book.id, openForReading = true)) },
                     onOpenAudio = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = true)) },
                     onAddServer = { navController.navigate(ServerUrlRoute) },
                     viewModel = library,
@@ -262,8 +265,9 @@ fun HelloNavHost(
                     bookId = route.bookId,
                     viewModel = library,
                     onBack = { navController.popBackStack() },
-                    onOpen = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = false)) },
+                    onOpen = { book -> navController.navigate(ReaderRoute(book.id, openForReading = true)) },
                     onOpenAudio = { book -> navController.navigate(ReaderRoute(book.id, openAudioPlayer = true)) },
+                    onResumeBook = { book -> navController.navigate(ReaderRoute(book.id)) },
                     onOpenSeries = { seriesUuid -> navController.navigate(SeriesDetailRoute(seriesUuid)) },
                     onOpenCollection = { collectionUuid -> navController.navigate(CollectionDetailRoute(collectionUuid)) },
                     onSearchCreator = { creator ->
@@ -295,10 +299,20 @@ fun HelloNavHost(
             }
             composable<ReaderRoute> { entry ->
                 val route = entry.toRoute<ReaderRoute>()
+                // An explicit tap applies at entry. Restored entries use the book's latest saved mode.
+                val entryMode = remember(entry) {
+                    when {
+                        entry.savedStateHandle.get<Boolean>("readerModeHandled") == true -> null
+                        route.openAudioPlayer -> true
+                        route.openForReading -> false
+                        else -> null
+                    }
+                }
                 ReaderScreen(
                     bookId = route.bookId,
-                    initialAudioOnlyView = route.openAudioPlayer,
+                    initialAudioOnlyView = entryMode,
                     onBack = { navController.popBackStack() },
+                    onEntryModeHandled = { entry.savedStateHandle["readerModeHandled"] = true },
                 )
             }
             composable<ServerUrlRoute> {

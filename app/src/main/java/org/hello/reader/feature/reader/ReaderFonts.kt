@@ -15,8 +15,20 @@ import androidx.compose.ui.text.font.FontFamily
 import org.hello.reader.core.model.ReaderFontFamily
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.ui.theme.AtkinsonHyperlegible
+import org.hello.reader.ui.theme.Bitter
+import org.hello.reader.ui.theme.CrimsonPro
+import org.hello.reader.ui.theme.EbGaramond
+import org.hello.reader.ui.theme.Figtree
+import org.hello.reader.ui.theme.GoogleSansFlex
+import org.hello.reader.ui.theme.Inter
+import org.hello.reader.ui.theme.Lexend
 import org.hello.reader.ui.theme.Literata
+import org.hello.reader.ui.theme.Lora
+import org.hello.reader.ui.theme.Newsreader
+import org.hello.reader.ui.theme.Nunito
 import org.hello.reader.ui.theme.OpenDyslexic
+import org.hello.reader.ui.theme.Quicksand
+import org.hello.reader.ui.theme.SourceSerif
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.IOException
@@ -64,12 +76,24 @@ object ReaderFontLoader {
         withContext(Dispatchers.IO) { loadTypeface(context.applicationContext, uri) }
 }
 
-/** Literata, Atkinson Hyperlegible and OpenDyslexic ship in res/font; Bookerly is proprietary, so it maps to the platform serif. */
+/** Every family ships in res/font except the platform serif (stored as BOOKERLY) and the user's own font. */
 internal fun builtInFontFamily(family: ReaderFontFamily): FontFamily = when (family) {
     ReaderFontFamily.ATKINSON_HYPERLEGIBLE -> AtkinsonHyperlegible
     ReaderFontFamily.LITERATA -> Literata
     ReaderFontFamily.BOOKERLY -> FontFamily.Serif
     ReaderFontFamily.OPEN_DYSLEXIC -> OpenDyslexic
+    ReaderFontFamily.GOOGLE_SANS_FLEX -> GoogleSansFlex
+    ReaderFontFamily.INTER -> Inter
+    ReaderFontFamily.FIGTREE -> Figtree
+    ReaderFontFamily.NUNITO -> Nunito
+    ReaderFontFamily.QUICKSAND -> Quicksand
+    ReaderFontFamily.LEXEND -> Lexend
+    ReaderFontFamily.LORA -> Lora
+    ReaderFontFamily.SOURCE_SERIF -> SourceSerif
+    ReaderFontFamily.EB_GARAMOND -> EbGaramond
+    ReaderFontFamily.CRIMSON_PRO -> CrimsonPro
+    ReaderFontFamily.NEWSREADER -> Newsreader
+    ReaderFontFamily.BITTER -> Bitter
     ReaderFontFamily.CUSTOM -> FontFamily.Default
 }
 

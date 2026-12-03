@@ -13,6 +13,7 @@ import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
 import org.hello.reader.core.engine.smil.AudioTrackItem
+import org.hello.reader.core.util.AppLog
 
 /**
  * Abstraction over Media3 [MediaController] / [NarrationPlayerService] so [org.hello.reader.feature.reader.ReaderViewModel]
@@ -107,17 +108,32 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
             future.addListener(
                 {
                     runCatching {
-                        controller = future.get()
+                        controller = future.get().also { c ->
+                            c.addListener(object : androidx.media3.common.Player.Listener {
+                                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                                    AppLog.e(TAG_AUDIO_CONTROLLER, "Player error ${error.errorCodeName}", error)
+                                    org.hello.reader.core.error.PlaybackErrors.report(
+                                        org.hello.reader.core.error.PlaybackErrors.from(error),
+                                    )
+                                }
+                            })
+                        }
                         pendingSetup?.invoke()
                         pendingSetup = null
                         if (pendingPlay) {
                             pendingPlay = false
                             controller?.play()
                         }
+                    }.onFailure {
+                        AppLog.e(TAG_AUDIO_CONTROLLER, "MediaController setup/play failed", it)
+                        org.hello.reader.core.error.PlaybackErrors.report(org.hello.reader.core.error.AppError.Playback.StartFailed)
                     }
                 },
                 ContextCompat.getMainExecutor(appContext),
             )
+        }.onFailure {
+            AppLog.e(TAG_AUDIO_CONTROLLER, "Failed to connect to NarrationPlayerService", it)
+            org.hello.reader.core.error.PlaybackErrors.report(org.hello.reader.core.error.AppError.Playback.StartFailed)
         }
     }
 
@@ -322,3 +338,5 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
         controller = null
     }
 }
+
+private const val TAG_AUDIO_CONTROLLER = "AudioPlaybackCtl"

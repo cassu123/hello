@@ -1,6 +1,8 @@
 package org.hello.reader.core.data
 
 import org.hello.reader.core.model.ServerProfile
+import org.hello.reader.core.error.ErrorMapper
+import org.hello.reader.core.error.toConnectionError
 import org.hello.reader.core.network.StorytellerApi
 import org.hello.reader.core.network.model.HealthResponseDto
 import org.hello.reader.core.network.model.LoginRequestDto
@@ -26,6 +28,8 @@ sealed interface ConnectionError {
     data object Unreachable : ConnectionError
     data object Timeout : ConnectionError
     data object TlsFailure : ConnectionError
+    data object DowngradeBlocked : ConnectionError
+    data object InsecureHttpNotAcknowledged : ConnectionError
     data object NotStoryteller : ConnectionError
     data class Unhealthy(val status: String) : ConnectionError
     data object InvalidCredentials : ConnectionError
@@ -39,6 +43,8 @@ sealed interface ConnectionError {
             Unreachable -> "The server refused the connection. Is Storyteller running?"
             Timeout -> "The server took too long to respond."
             TlsFailure -> "Secure connection failed. Check the server's HTTPS certificate."
+            DowngradeBlocked -> "Your server tried to switch to an unencrypted (http) connection. Hello blocked it to protect your login."
+            InsecureHttpNotAcknowledged -> "This server uses an unencrypted connection. Confirm the warning before connecting."
             NotStoryteller -> "That address responded, but it isn't a Storyteller server."
             is Unhealthy -> "The server reported status \"$status\"."
             InvalidCredentials -> "Incorrect username or password."
@@ -58,6 +64,7 @@ class ServerConnectionRepository(
     private val vault: SecurityVault,
     private val newId: () -> String = { UUID.randomUUID().toString() },
     private val clock: () -> Long = System::currentTimeMillis,
+    private val currentMajorVersion: Int = org.hello.reader.core.network.InsecureHttpConsent.majorVersion(org.hello.reader.BuildConfig.VERSION_NAME),
 ) {
 
     suspend fun checkHealth(baseUrl: String): ConnectionResult<HealthResponseDto> = call {
@@ -178,23 +185,24 @@ class ServerConnectionRepository(
             createdAt = now,
             lastUsedAt = now,
         )
-        vault.saveProfile(profile)
-        return profile
+        // SU8: carry the setup-screen consent into the encrypted profile (with the app's major
+        // version, so a major update asks again). Profiles that don't need consent stay null.
+        val needsConsent = baseUrl.toHttpUrl().let(org.hello.reader.core.network.NetworkPolicy::requiresConsent)
+        val consented = when {
+            !needsConsent -> profile.copy(insecureHttpAckMajor = null)
+            org.hello.reader.core.network.InsecureHttpConsent.hasSetupConsent(baseUrl) ->
+                profile.copy(insecureHttpAckMajor = currentMajorVersion)
+            else -> profile
+        }
+        vault.saveProfile(consented)
+        return consented
     }
 
     private inline fun <T> call(block: () -> ConnectionResult<T>): ConnectionResult<T> = try {
         block()
-    } catch (e: UnknownHostException) {
-        ConnectionResult.Failure(ConnectionError.HostNotFound)
-    } catch (e: ConnectException) {
-        ConnectionResult.Failure(ConnectionError.Unreachable)
-    } catch (e: SocketTimeoutException) {
-        ConnectionResult.Failure(ConnectionError.Timeout)
-    } catch (e: SSLException) {
-        ConnectionResult.Failure(ConnectionError.TlsFailure)
-    } catch (e: SerializationException) {
-        ConnectionResult.Failure(ConnectionError.NotStoryteller)
-    } catch (e: IOException) {
-        ConnectionResult.Failure(ConnectionError.Network(e.message))
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        ConnectionResult.Failure(ErrorMapper.fromThrowable(e).toConnectionError())
     }
 }

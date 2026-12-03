@@ -6,9 +6,10 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CAMERA" />
 
-    <!-- Background narration (Media3 MediaSessionService). -->
+    <!-- Background narration (Media3 MediaSessionService) and book downloads (WorkManager foreground dataSync). -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- Android 13+: the playback notification carries lock-screen controls. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
@@ -20,6 +21,8 @@
     <application
         android:name=".app.HelloApplication"
         android:allowBackup="true"
+        android:backupAgent=".core.backup.HelloBackupAgent"
+        android:fullBackupOnly="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -48,13 +51,19 @@
             android:exported="true"
             android:foregroundServiceType="mediaPlayback"
             tools:ignore="ExportedService">
-            <!-- Exported so system UI, Bluetooth, Android Auto, and MediaBrowser controllers can bind; caller verification happens in onGetSession. -->
+            <!-- Exported so system UI, Bluetooth, Android Auto and other controllers can bind. Caller trust is checked in onConnect and the library callbacks (MediaControllerTrust): untrusted apps get transport controls only, no library browsing or cover grants. -->
             <intent-filter>
                 <action android:name="androidx.media3.session.MediaLibraryService" />
                 <action android:name="androidx.media3.session.MediaSessionService" />
                 <action android:name="android.media.browse.MediaBrowserService" />
             </intent-filter>
         </service>
+
+        <!-- WorkManager foreground service for uninterrupted background book downloads (Android 14+). -->
+        <service
+            android:name="androidx.work.impl.foreground.SystemForegroundService"
+            android:foregroundServiceType="dataSync"
+            tools:node="merge" />
 
         <provider
             android:name="androidx.core.content.FileProvider"
@@ -83,6 +92,19 @@
                 android:resource="@xml/continue_reading_widget_info" />
         </receiver>
 
+        <!-- Home-Screen "Now Playing" Widget (Jetpack Glance) -->
+        <receiver
+            android:name=".feature.widget.NowPlayingWidgetReceiver"
+            android:exported="true"
+            android:label="@string/widget_now_playing_name">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/now_playing_widget_info" />
+        </receiver>
+
         <!-- Home-Screen "Downloaded Books" Widget (Jetpack Glance) -->
         <receiver
             android:name=".feature.widget.DownloadedBooksWidgetReceiver"
@@ -95,6 +117,16 @@
                 android:name="android.appwidget.provider"
                 android:resource="@xml/downloaded_books_widget_info" />
         </receiver>
+
+        <!-- Home-Screen Widget Configuration Activity -->
+        <activity
+            android:name=".feature.widget.WidgetConfigActivity"
+            android:exported="true"
+            android:theme="@style/Theme.Hello">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_CONFIGURE" />
+            </intent-filter>
+        </activity>
 
         <!-- Bundled ML Kit barcode model: no Play Services download needed. -->
         <meta-data

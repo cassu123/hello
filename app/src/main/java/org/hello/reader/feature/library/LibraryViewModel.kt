@@ -2,6 +2,9 @@ package org.hello.reader.feature.library
 
 import android.net.Uri
 import androidx.annotation.StringRes
+import androidx.work.WorkInfo
+import java.util.UUID
+import org.hello.reader.core.download.BookDownloadWorker
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.viewModelScope
@@ -12,6 +15,9 @@ import org.hello.reader.app.appContainer
 import org.hello.reader.core.data.BookRepository
 import org.hello.reader.core.data.ReaderPreferencesRepository
 import org.hello.reader.core.database.entity.BookCollectionCrossRef
+import org.hello.reader.core.error.AppError
+import org.hello.reader.core.error.AppErrorException
+import org.hello.reader.core.error.ErrorMapper
 import org.hello.reader.core.database.entity.BookSeriesCrossRef
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookCollection
@@ -19,6 +25,7 @@ import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.BookSeriesEntry
 import org.hello.reader.core.model.CollectionGroupedBooks
 import org.hello.reader.core.model.HomeShelfConfig
+import org.hello.reader.core.util.AppLog
 import org.hello.reader.core.model.HomeShelfType
 import org.hello.reader.core.model.ReadingStatusItem
 import org.hello.reader.core.model.Series
@@ -26,10 +33,12 @@ import org.hello.reader.core.model.SeriesWithBooks
 import org.hello.reader.core.model.ServerProfile
 import org.hello.reader.core.model.SyncCheckpoint
 import org.hello.reader.core.network.NetworkModule
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +51,13 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.encodeToString
+
+data class DownloadErrorEvent(
+    val workId: UUID,
+    val bookId: String?,
+    val format: BookMediaType?,
+    val error: AppError.Storage,
+)
 
 enum class LibraryTab(@StringRes val labelRes: Int) {
     BOOKS(R.string.tab_books),
@@ -80,6 +96,7 @@ data class LibraryUiState(
     val downloadedReadaloudIds: Set<String> = emptySet(),
     val isRefreshing: Boolean = false,
     val refreshError: String? = null,
+    val refreshAppError: AppError? = null,
     /** Newest additions first, for the Home shelf. */
     val recentlyAdded: List<Book> = emptyList(),
     /** Free-text search over title, author, narrator, tags and series. */
@@ -94,13 +111,21 @@ class LibraryViewModel(
     private val downloads: DownloadScheduler,
     private val imports: BookImportController<Uri>? = null,
     private val preferencesRepository: ReaderPreferencesRepository? = null,
+    private val persistenceScope: CoroutineScope? = null,
 ) : ViewModel() {
+
+    /** Outlives the ViewModel when provided so downloads queued right before navigating away always enqueue. */
+    private val downloadScope: CoroutineScope get() = persistenceScope ?: viewModelScope
 
     /** Imports in progress (app-wide), for a progress indicator. */
     val importsInProgress: StateFlow<Int> = imports?.inProgress ?: MutableStateFlow(0)
 
     /** Import outcomes (app-wide), for a snackbar. */
     val importEvents: SharedFlow<ImportEvent> = imports?.events ?: MutableSharedFlow()
+
+    private val _downloadErrors = MutableSharedFlow<DownloadErrorEvent>(extraBufferCapacity = 16)
+    val downloadErrors: SharedFlow<DownloadErrorEvent> = _downloadErrors.asSharedFlow()
+    private val observedFailedWorkIds = mutableSetOf<UUID>()
 
     private val filter = MutableStateFlow<LibraryFilter>(LibraryFilter.All)
     private val sort = MutableStateFlow(LibrarySort.RECENT)
@@ -114,6 +139,7 @@ class LibraryViewModel(
         val isLoaded: Boolean = false,
         val isRefreshing: Boolean = false,
         val error: String? = null,
+        val appError: AppError? = null,
         val reachable: Boolean? = null,
     )
 
@@ -291,6 +317,7 @@ class LibraryViewModel(
             downloadedReadaloudIds = core.downloadedReadaloudIds,
             isRefreshing = inputs.refresh.isRefreshing,
             refreshError = inputs.refresh.error,
+            refreshAppError = inputs.refresh.appError,
             recentlyAdded = books.sortedByDescending { it.createdAt }.take(RECENTLY_ADDED_LIMIT),
             serverReachable = inputs.refresh.reachable.takeIf { profile != null },
         )
@@ -302,6 +329,44 @@ class LibraryViewModel(
             // Includes "no server": refresh() then just marks the (local) library as loaded,
             // so a fresh install shows its empty state instead of spinning forever.
             activeProfile.distinctUntilChangedBy { it?.id }.collect { refresh() }
+        }
+
+        viewModelScope.launch {
+            var seeded = false
+            downloads.observeWorkInfo().collect { workInfos ->
+                if (!seeded) {
+                    // WorkManager keeps finished work for ~a day: failures that already existed when
+                    // this screen started were reported before, so don't re-announce them on every launch.
+                    seeded = true
+                    workInfos.filter { it.state == WorkInfo.State.FAILED }.forEach { observedFailedWorkIds.add(it.id) }
+                    return@collect
+                }
+                for (info in workInfos) {
+                    if (info.state == WorkInfo.State.FAILED) {
+                        if (observedFailedWorkIds.add(info.id)) {
+                            val errorCode = info.outputData.getString(BookDownloadWorker.KEY_ERROR)
+                            val bookId = info.outputData.getString(BookDownloadWorker.KEY_BOOK_ID)
+                            val formatStr = info.outputData.getString(BookDownloadWorker.KEY_REQUESTED_MEDIA_TYPE)
+                            val format = formatStr?.let { runCatching { BookMediaType.valueOf(it) }.getOrNull() }
+                            val storageError: AppError.Storage = when (errorCode) {
+                                BookDownloadWorker.ERROR_DISK_FULL -> AppError.Storage.DiskFull
+                                BookDownloadWorker.ERROR_CORRUPT_FILE -> AppError.Storage.CorruptFile
+                                BookDownloadWorker.ERROR_INTERRUPTED -> AppError.Storage.Interrupted
+                                BookDownloadWorker.ERROR_UNSAFE_IDENTIFIER -> AppError.Storage.UnsafeIdentifier
+                                else -> AppError.Storage.Generic(errorCode)
+                            }
+                            _downloadErrors.emit(
+                                DownloadErrorEvent(
+                                    workId = info.id,
+                                    bookId = bookId,
+                                    format = format,
+                                    error = storageError,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -324,25 +389,28 @@ class LibraryViewModel(
     fun refresh() {
         if (refresh.value.isRefreshing) return
         if (activeProfile.value == null) {
-            refresh.value = RefreshState(isLoaded = true, isRefreshing = false, error = null)
+            refresh.value = RefreshState(isLoaded = true, isRefreshing = false, error = null, appError = null)
             return
         }
-        refresh.update { it.copy(isRefreshing = true, error = null) }
+        refresh.update { it.copy(isRefreshing = true, error = null, appError = null) }
         viewModelScope.launch {
             val result = repository.refreshCatalog()
+            val ex = result.exceptionOrNull()
+            val appError = (ex as? AppErrorException)?.error ?: ex?.let { ErrorMapper.fromThrowable(it) }
             refresh.value = RefreshState(
                 isLoaded = true,
                 isRefreshing = false,
                 reachable = result.isSuccess,
                 // The technical reason; the screen words the message around it.
-                error = result.exceptionOrNull()?.let { err -> err.localizedMessage ?: err.message ?: err.javaClass.simpleName },
+                error = ex?.localizedMessage ?: ex?.message ?: ex?.javaClass?.simpleName,
+                appError = appError,
             )
             // Bring in-progress books up to date; any real conflict is asked about when that book opens.
             repository.observeContinueReading().first().forEach { repository.syncBookPosition(it.id) }
         }
     }
 
-    fun dismissError() = refresh.update { it.copy(error = null) }
+    fun dismissError() = refresh.update { it.copy(error = null, appError = null) }
 
     fun importBook(uri: Uri) {
         imports?.import(uri)
@@ -367,18 +435,30 @@ class LibraryViewModel(
     /**
      * Writes QUEUED to Room before enqueueing, so the card updates immediately and
      * the worker's own DOWNLOADING write can never be overwritten by a late QUEUED.
+     * Runs on [downloadScope] so leaving the screen or backgrounding the app right after
+     * tapping Download never cancels the enqueue.
      */
     fun download(book: Book, format: BookMediaType? = null) {
-        viewModelScope.launch {
-            repository.markDownloadQueued(book)
+        downloadScope.launch {
+            repository.markDownloadQueued(book, format)
             downloads.enqueue(book, format)
+        }
+    }
+
+    fun retryDownload(bookId: String, format: BookMediaType? = null) {
+        downloadScope.launch {
+            val book = repository.observeLibrary().first().firstOrNull { it.id == bookId }
+            if (book != null) {
+                repository.markDownloadQueued(book, format)
+                downloads.enqueue(book, format)
+            }
         }
     }
 
     /** The worker also resets status on cancellation; marking here covers a job that never started. */
     fun cancelDownload(book: Book) {
         downloads.cancel(book)
-        viewModelScope.launch { repository.markDownloadCancelled(book) }
+        downloadScope.launch { repository.markDownloadCancelled(book) }
     }
 
 
@@ -420,17 +500,18 @@ class LibraryViewModel(
     }
 
     fun bulkDownload(formats: Set<BookMediaType>) {
-        viewModelScope.launch {
-            val ids = selectedBookIds.value.toList()
-            val allBooks = state.value.byId.values.ifEmpty { state.value.books }
-            val books = allBooks.filter { it.id in ids }
+        val ids = selectedBookIds.value.toList()
+        val allBooks = state.value.byId.values.ifEmpty { state.value.books }
+        val books = allBooks.filter { it.id in ids }
+        clearSelection()
+        downloadScope.launch {
             for (book in books) {
                 val available = book.availableFormats().intersect(formats)
                 for (format in available) {
-                    download(book, format)
+                    repository.markDownloadQueued(book, format)
+                    downloads.enqueue(book, format)
                 }
             }
-            clearSelection()
         }
     }
 
@@ -457,7 +538,7 @@ class LibraryViewModel(
         viewModelScope.launch {
             val result = repository.updateBookReadingStatus(book.id, statusItem)
             if (result.isFailure) {
-                onError?.invoke(result.exceptionOrNull()?.localizedMessage ?: "Failed to update reading status")
+                onError?.invoke("Couldn't update the reading status. Try again.")
             }
         }
     }
@@ -489,13 +570,17 @@ class LibraryViewModel(
             val profileKey = repository.activeProfileKey()
             val storedJson = try {
                 preferencesRepository?.homeShelvesJson(profileKey)?.firstOrNull()
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                AppLog.w("LibraryViewModel", "Could not read home shelves; using defaults", e)
                 null
             }
             val userShelves: List<HomeShelfConfig>? = if (!storedJson.isNullOrBlank()) {
                 try {
                     NetworkModule.json.decodeFromString<List<HomeShelfConfig>>(storedJson)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    AppLog.w("LibraryViewModel", "Stored home shelves JSON is corrupt; using defaults", e)
                     null
                 }
             } else null
@@ -539,7 +624,11 @@ class LibraryViewModel(
                 val profileKey = repository.activeProfileKey()
                 val json = NetworkModule.json.encodeToString(shelves)
                 prefs.saveHomeShelvesJson(json, profileKey)
-            } catch (_: Exception) {
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Surfaced in E2 (see e1-inventory.md).
+                AppLog.w("LibraryViewModel", "Failed to persist home shelves; edits not saved", e)
             }
         }
     }
@@ -558,9 +647,10 @@ class LibraryViewModel(
                 LibraryViewModel(
                     repository = container.bookRepository,
                     activeProfile = container.vault.activeProfile,
-                    downloads = WorkManagerDownloadScheduler(checkNotNull(this[APPLICATION_KEY])),
+                    downloads = container.downloadScheduler,
                     imports = container.bookImports,
                     preferencesRepository = container.readerPreferencesRepository,
+                    persistenceScope = container.applicationScope,
                 )
             }
         }

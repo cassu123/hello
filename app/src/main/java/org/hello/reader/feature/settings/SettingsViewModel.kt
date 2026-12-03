@@ -1,5 +1,8 @@
 package org.hello.reader.feature.settings
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.hello.reader.core.network.InsecureHttpConsent
+import org.hello.reader.core.network.NetworkPolicy
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -31,6 +34,8 @@ class SettingsViewModel(
     private val imports: BookImportController<Uri>,
     bookDao: BookDao,
     private val preferencesRepository: ReaderPreferencesRepository? = null,
+    /** SU9: status check of a candidate home address; returns its fingerprint or null. */
+    private val probeHomeAddress: suspend (String) -> String? = { null },
 ) : ViewModel() {
 
     val activeProfile: StateFlow<ServerProfile?> = vault.activeProfile
@@ -119,6 +124,56 @@ class SettingsViewModel(
         }
     }
 
+    /** SU8: true if [profile] is plain http to a public address (needs the user's consent). */
+    fun needsInsecureConsent(profile: ServerProfile): Boolean =
+        profile.baseUrl.toHttpUrlOrNull()?.let(NetworkPolicy::requiresConsent) == true
+
+    fun isInsecureConsented(profile: ServerProfile): Boolean =
+        InsecureHttpConsent.profileConsented(profile, currentMajor)
+
+    /** SU8: give or withdraw consent. Withdrawn = Hello sends nothing to this server. */
+    fun setInsecureConsent(profile: ServerProfile, allowed: Boolean) {
+        viewModelScope.launch {
+            vault.saveProfile(profile.copy(insecureHttpAckMajor = if (allowed) currentMajor else null))
+        }
+    }
+
+    private val currentMajor: Int = InsecureHttpConsent.majorVersion(org.hello.reader.BuildConfig.VERSION_NAME)
+
+    /** SU9 result of trying to save a home-network address. */
+    enum class HomeAddressResult { SAVED, INVALID, NOT_HOME_NETWORK, NEEDS_RISK_ACCEPTANCE, UNREACHABLE }
+
+    /** Pure validation (unit-tested): normalized home address, or the reason it's refused. */
+    fun validateHomeAddress(input: String, riskAccepted: Boolean): Pair<String?, HomeAddressResult?> {
+        val base = (org.hello.reader.core.network.ServerUrl.normalize(input) as? org.hello.reader.core.network.ServerUrl.Result.Valid)?.baseUrl
+            ?: return null to HomeAddressResult.INVALID
+        val url = base.toHttpUrlOrNull() ?: return null to HomeAddressResult.INVALID
+        if (!NetworkPolicy.isLocalHost(url.host)) return null to HomeAddressResult.NOT_HOME_NETWORK
+        if (!url.isHttps && !riskAccepted) return null to HomeAddressResult.NEEDS_RISK_ACCEPTANCE
+        return base to null
+    }
+
+    suspend fun saveHomeAddress(profile: ServerProfile, input: String, riskAccepted: Boolean): HomeAddressResult {
+        val (base, refusal) = validateHomeAddress(input, riskAccepted)
+        if (refusal != null || base == null) return refusal ?: HomeAddressResult.INVALID
+        val fingerprint = probeHomeAddress(base) ?: return HomeAddressResult.UNREACHABLE
+        vault.saveProfile(
+            profile.copy(
+                localUrl = base,
+                localFingerprint = fingerprint,
+                localHttpRiskAccepted = !base.startsWith("https://") && riskAccepted,
+            ),
+        )
+        return HomeAddressResult.SAVED
+    }
+
+    fun removeHomeAddress(profile: ServerProfile) {
+        viewModelScope.launch {
+            vault.saveProfile(profile.copy(localUrl = null, localFingerprint = null, localHttpRiskAccepted = false))
+            org.hello.reader.core.network.LocalRoute.setActive(profile.id, null)
+        }
+    }
+
     fun disconnectProfile() {
         viewModelScope.launch {
             vault.clearActiveProfile()
@@ -139,6 +194,12 @@ class SettingsViewModel(
                     imports = container.bookImports,
                     preferencesRepository = container.readerPreferencesRepository,
                     bookDao = container.database.bookDao(),
+                    probeHomeAddress = { url ->
+                        kotlinx.coroutines.withTimeoutOrNull(5_000L) {
+                            (container.serverConnectionRepository.checkHealth(url) as? org.hello.reader.core.data.ConnectionResult.Success)
+                                ?.value?.let(org.hello.reader.core.network.LocalRoute::fingerprint)
+                        }
+                    },
                 )
             }
         }

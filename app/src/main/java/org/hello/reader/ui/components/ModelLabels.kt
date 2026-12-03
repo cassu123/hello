@@ -38,10 +38,11 @@ fun HighlightColor.nameRes(): Int = when (this) {
 
 /**
  * Typeface names are proper names and stay as they are; only the user's own font needs a label.
- * Atkinson Hyperlegible is shortened to fit a chip.
+ * The longest names are shortened to fit a tile.
  */
 fun ReaderFontFamily.chipName(customLabel: String): String = when (this) {
     ReaderFontFamily.ATKINSON_HYPERLEGIBLE -> "Atkinson"
+    ReaderFontFamily.GOOGLE_SANS_FLEX -> "Google Sans"
     ReaderFontFamily.CUSTOM -> customLabel
     else -> displayName
 }

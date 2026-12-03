@@ -61,15 +61,26 @@ data class MeasuredLine(
     val endsMidWord: Boolean = false,
 )
 
-/** A contiguous run of one paragraph's lines that sits on a single page. */
+/** A contiguous run of one paragraph's lines (and/or inline/full-page image) that sits on a single page. */
 data class PageFragment(val sentence: ReaderSentenceItem, val start: Int, val end: Int) {
-    val text: String get() = sentence.text.substring(start, end)
+    val text: String
+        get() = if (start >= end || sentence.text.isEmpty()) "" else sentence.text.substring(start, end)
     val isParagraphStart: Boolean get() = start == 0
+    val hasImage: Boolean get() = isParagraphStart && sentence.hasImage
+
+    /** A paragraph's footnote button follows its last line, so only the fragment with that line has it. */
+    val showsFootnote: Boolean get() = !sentence.footnoteText.isNullOrBlank() && end >= sentence.text.trimEnd().length
 }
 
 data class ReaderPage(val fragments: List<PageFragment>) {
     /** True when this page shows any part of [elementId]; used to follow narration across pages. */
     fun contains(elementId: String): Boolean = fragments.any { it.sentence.elementId == elementId }
+
+    val isFullPageImagePage: Boolean
+        get() = fragments.size == 1 && fragments[0].sentence.fillsPage
+
+    val hasImages: Boolean
+        get() = fragments.any { it.hasImage }
 }
 
 /** Two-page book spread for dual-page view on foldables and tablets. Left page is always even-aligned. */
@@ -83,6 +94,68 @@ data class ReaderSpread(
 
     fun contains(elementId: String): Boolean =
         leftPage.contains(elementId) || rightPage?.contains(elementId) == true
+}
+
+/**
+ * Precomputed index mapping element IDs to their page locations and character spans.
+ *
+ * Built once per pagination result in O(total fragments) so that hot-path lookups
+ * during audio playback (tick ~200ms) are O(1) for unsplit elements and O(k) for
+ * elements split across k pages, avoiding a full O(total pages) scan on every tick.
+ */
+class NarrationPageIndex(pages: List<ReaderPage>) {
+
+    data class Span(val pageIndex: Int, val charCount: Int)
+
+    private val elementSpans: Map<String, List<Span>>
+
+    init {
+        val map = mutableMapOf<String, MutableList<Span>>()
+        for ((pageIndex, page) in pages.withIndex()) {
+            for (fragment in page.fragments) {
+                val elementId = fragment.sentence.elementId
+                val charCount = fragment.end - fragment.start
+                map.getOrPut(elementId) { mutableListOf() }.add(Span(pageIndex, charCount))
+            }
+        }
+        elementSpans = map
+    }
+
+    /** Index of the first page showing [elementId], or null if it isn't on any page. */
+    fun pageOf(elementId: String?): Int? {
+        if (elementId == null) return null
+        return elementSpans[elementId]?.firstOrNull()?.pageIndex
+    }
+
+    /**
+     * Index of the page showing the narration character at [progress] (0..1) within [elementId].
+     *
+     * For an unsplit element, returns the same page as [pageOf].
+     * For an element split across multiple pages, resolves which page holds the character
+     * at [progress] * totalCharacters.
+     * Returns null if [elementId] is null or not found on any page.
+     */
+    fun pageForNarration(elementId: String?, progress: Float): Int? {
+        if (elementId == null) return null
+        val spans = elementSpans[elementId] ?: return null
+        if (spans.isEmpty()) return null
+        if (spans.size == 1) return spans[0].pageIndex
+
+        val totalChars = spans.sumOf { it.charCount }
+        if (totalChars <= 0) return spans[0].pageIndex
+
+        val clampedProgress = progress.coerceIn(0f, 1f)
+        val targetChar = (clampedProgress * totalChars).toInt().coerceIn(0, totalChars - 1)
+
+        var accumulated = 0
+        for (span in spans) {
+            accumulated += span.charCount
+            if (targetChar < accumulated) {
+                return span.pageIndex
+            }
+        }
+        return spans.last().pageIndex
+    }
 }
 
 /**
@@ -147,7 +220,7 @@ object ReaderPaginator {
         measureChunk: (sentences: List<ReaderSentenceItem>) -> List<List<MeasuredLine>>,
     ): List<ReaderPage> {
         if (pageHeightPx <= 0f || sentences.isEmpty()) return emptyList()
-        val nonBlank = sentences.filter { it.text.isNotBlank() }
+        val nonBlank = sentences.filter { it.hasContent }
         if (nonBlank.isEmpty()) return emptyList()
 
         val measured = measureSentencesParallel(nonBlank, maxWorkers, measureChunk)
@@ -202,21 +275,39 @@ object ReaderPaginator {
         var previousHref: String? = null
 
         for (sentence in sentences) {
-            if (sentence.text.isBlank()) continue
+            if (!sentence.hasContent) continue
+
+            if (sentence.fillsPage) {
+                if (linesOnPage.isNotEmpty() || pendingLines.isNotEmpty()) {
+                    flushPage()
+                }
+                val measured = measure(sentence).filter { it.end > it.start || it.height > 0f }
+                if (measured.isNotEmpty()) {
+                    for (line in measured) {
+                        linesOnPage += PlacedLine(sentence, line, 0f)
+                    }
+                } else {
+                    linesOnPage += PlacedLine(sentence, MeasuredLine(0, sentence.text.length, pageHeight), 0f)
+                }
+                flushPage()
+                previousHref = sentence.textHref
+                continue
+            }
+
             val isNewDocument = previousHref != null && sentence.textHref != previousHref
             val isNewChapter = isNewDocument || (previousHref != null && sentence.isChapterStart)
             previousHref = sentence.textHref
 
             if (isNewChapter && (linesOnPage.isNotEmpty() || pendingLines.isNotEmpty())) {
                 val hasBodyText = linesOnPage.any { placed ->
-                    !placed.sentence.isChapterStart && !isChapterHeadingText(placed.sentence.text)
+                    (!placed.sentence.isChapterStart && !isChapterHeadingText(placed.sentence.text)) || placed.sentence.hasImage
                 }
                 if (hasBodyText || isNewDocument) {
                     flushPage()
                 }
             }
 
-            val measured = measure(sentence).filter { it.end > it.start }
+            val measured = measure(sentence).filter { it.end > it.start || (sentence.hasImage && it.height > 0f) }
             for (line in measured) {
                 pendingLines.add(sentence to line)
             }
@@ -257,7 +348,7 @@ object ReaderPaginator {
 
     /** Index of the page showing [elementId], or null if it isn't on any page. */
     fun pageOf(pages: List<ReaderPage>, elementId: String?): Int? =
-        elementId?.let { id -> pages.indexOfFirst { it.contains(id) }.takeIf { it >= 0 } }
+        NarrationPageIndex(pages).pageOf(elementId)
 
     /**
      * Index of the page showing the narration character at [progress] (0..1) within [elementId].
@@ -267,34 +358,8 @@ object ReaderPaginator {
      * which page holds the character at [progress] * totalCharacters.
      * Returns null if [elementId] is null or not found on any page.
      */
-    fun pageForNarration(pages: List<ReaderPage>, elementId: String?, progress: Float): Int? {
-        if (elementId == null) return null
-        val matching = mutableListOf<Pair<Int, PageFragment>>()
-        for ((pageIndex, page) in pages.withIndex()) {
-            for (fragment in page.fragments) {
-                if (fragment.sentence.elementId == elementId) {
-                    matching.add(pageIndex to fragment)
-                }
-            }
-        }
-        if (matching.isEmpty()) return null
-        if (matching.size == 1) return matching.first().first
-
-        val totalChars = matching.sumOf { (it.second.end - it.second.start) }
-        if (totalChars <= 0) return matching.first().first
-
-        val clampedProgress = progress.coerceIn(0f, 1f)
-        val targetChar = (clampedProgress * totalChars).toInt().coerceIn(0, totalChars - 1)
-
-        var accumulated = 0
-        for ((pageIndex, fragment) in matching) {
-            accumulated += (fragment.end - fragment.start)
-            if (targetChar < accumulated) {
-                return pageIndex
-            }
-        }
-        return matching.last().first
-    }
+    fun pageForNarration(pages: List<ReaderPage>, elementId: String?, progress: Float): Int? =
+        NarrationPageIndex(pages).pageForNarration(elementId, progress)
 
     /** Number of spreads for the given page count: always ceil(pageCount / 2). */
     fun spreadCount(pageCount: Int): Int = if (pageCount <= 0) 0 else (pageCount + 1) / 2

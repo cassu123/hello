@@ -40,6 +40,14 @@ class SyncCheckpointTest {
     }
 
     @Test
+    fun `track relative cloud time is compared using whole book progress`() {
+        val local = checkpoint(audioMs = 870_000L, durationMs = 46_000_000L, percent = 1f, href = "track02.mp3")
+        val cloud = checkpoint(audioMs = 15_000L, percent = 1f, href = "track02.mp3", sentence = "t=15")
+        assertFalse(local.conflictsWith(cloud))
+        assertTrue(local.conflictsWith(cloud.copy(progressPercent = 1.5f)))
+    }
+
+    @Test
     fun `the same sentence never conflicts whatever the audio clocks say`() {
         val local = checkpoint(audioMs = 10_000L, durationMs = 600_000L, sentence = "s-4")
         val remote = checkpoint(audioMs = 500_000L, durationMs = 600_000L, sentence = "s-4")

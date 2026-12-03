@@ -27,7 +27,11 @@ object Radius {
     val Small = 8.dp
     val Control = 12.dp
     val Card = 16.dp
+    val Tile = 24.dp
     val Sheet = 28.dp
+
+    /** The extra-round top of the Aa sheet. */
+    val Pillow = 36.dp
 }
 
 val HelloShapes = Shapes(

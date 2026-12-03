@@ -30,8 +30,10 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -67,12 +69,17 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextMeasurer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.intl.LocaleList
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import java.io.File
+import kotlin.math.abs
 import org.hello.reader.core.engine.smil.isChapterHeadingText
+import org.hello.reader.core.model.ComicReadingMode
+import org.hello.reader.core.model.EInkImageFilterMode
 import org.hello.reader.core.model.PageTurnAnimation
 import org.hello.reader.core.model.ReadingLayoutMode
 import org.hello.reader.core.model.TwoPageViewMode
@@ -94,6 +101,8 @@ data class ParagraphDecorations(
     val selectionColor: Color,
 )
 
+private fun LocaleList.toLanguageTags(): String = joinToString(",") { it.toLanguageTag() }
+
 /** Horizontal padding [ReaderTextBlock] adds on each side; subtracted when measuring pages. */
 private val BlockHorizontalPadding = 10.dp
 
@@ -104,6 +113,70 @@ internal val PageBottomPadding = 40.dp
 internal fun isSentenceResumed(elementId: String, resumedElementId: String?): Boolean {
     if (resumedElementId == null) return false
     return elementId == resumedElementId || elementId.startsWith(resumedElementId) || resumedElementId.startsWith(elementId)
+}
+
+/**
+ * Shared predicate deciding whether a book is a comic / image-led book eligible for Guided Panel
+ * View. Based on fixed-layout/comic metadata, plus a strict majority-of-pages full-page-image
+ * fallback for reflowable image-only EPUB comics. A novel with a cover or occasional illustrations
+ * never qualifies.
+ */
+internal fun isComicBookContent(
+    isFixedLayoutOrComic: Boolean,
+    sentences: List<ReaderSentenceItem>,
+): Boolean {
+    if (isFixedLayoutOrComic) return true
+    val contentItems = sentences.filter { it.hasContent }
+    if (contentItems.size < 2) return false
+    val fullPageImages = contentItems.count { it.fillsPage }
+    return fullPageImages >= 2 && fullPageImages * 2 > contentItems.size
+}
+
+/**
+ * Tracks one-shot panel-entry edges per spread index for Guided Panel View.
+ *
+ * Only explicit backward step actions (stepping back past panel 1 onto the previous page) mark
+ * the target spread to open at its last panel. Every other navigation (TOC, bookmark, search,
+ * narration auto-follow, Full Page paging) and every mode toggle opens at panel 1.
+ */
+internal class GuidedEntryEdgeTracker {
+    private val pendingFromEnd = mutableMapOf<Int, Boolean>()
+
+    fun recordExplicitStep(targetSpread: Int, isBackward: Boolean) {
+        if (isBackward) {
+            pendingFromEnd[targetSpread] = true
+        } else {
+            pendingFromEnd.remove(targetSpread)
+        }
+    }
+
+    fun clearAll() {
+        pendingFromEnd.clear()
+    }
+
+    /** Drops stale pending marks for every spread except [spreadIndex] when the active spread changes. */
+    fun retainOnly(spreadIndex: Int) {
+        pendingFromEnd.keys.retainAll { it == spreadIndex }
+    }
+
+    fun shouldEnterFromEnd(spreadIndex: Int): Boolean = pendingFromEnd[spreadIndex] == true
+
+    fun consume(spreadIndex: Int): Boolean = pendingFromEnd.remove(spreadIndex) == true
+}
+
+/**
+ * Matches [stepGuidedOrTurn]: in-page panel stepping is only available while [ComicZoomState.isPanelStepActive]
+ * is true (never while peeking at the full page), otherwise chevrons reflect spread bounds only.
+ */
+internal fun canStepGuidedComic(
+    logicalDelta: Int,
+    currentSpread: Int,
+    spreadCount: Int,
+    zoom: ComicZoomState,
+): Boolean = if (logicalDelta < 0) {
+    currentSpread > 0 || zoom.canStepWithinPage(-1)
+} else {
+    currentSpread < spreadCount - 1 || zoom.canStepWithinPage(1)
 }
 
 /**
@@ -144,24 +217,34 @@ fun ReaderCanvas(
     narrationProgress: () -> Float = { 0f },
     fontFamilyName: String? = null,
     customFontUri: String? = null,
+    pageProgressionDirection: String = "ltr",
+    onCurrentPageHasImageChanged: (Boolean) -> Unit = {},
+    eInkImageFilterMode: EInkImageFilterMode = EInkImageFilterMode.AUTO,
+    comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
+    chromeVisible: Boolean = false,
+    isComicBook: Boolean = isComicBookContent(isFixedLayoutOrComic = false, sentences = sentences),
 ) {
     val currentOnSpreadGutter by rememberUpdatedState(onSpreadGutterChanged)
     if (layoutMode != ReadingLayoutMode.PAGED) {
         LaunchedEffect(Unit) { currentOnSpreadGutter(null) }
     }
-    when (layoutMode) {
-        ReadingLayoutMode.CONTINUOUS_SCROLL -> ContinuousCanvas(
-            sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
-            decorations, gestures, scrollRequests, onVisibleElementChanged, modifier, resumedElementId, eInkOptimized, onClearResumeHighlight,
-            onActiveElementVisible, isFollowingNarration, onFollowingNarrationChanged,
-        )
-        ReadingLayoutMode.PAGED -> PagedCanvas(
-            sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
-            decorations, gestures, scrollRequests, onVisibleElementChanged, onPageChanged, pageTurnAnimation, eInkOptimized, twoPageViewMode, backgroundColor, modifier,
-            resumedElementId, onClearResumeHighlight, onActiveElementVisible, currentOnSpreadGutter,
-            isFollowingNarration, onFollowingNarrationChanged, narrationProgress,
-            fontFamilyName, customFontUri,
-        )
+    CompositionLocalProvider(LocalEInkImageFilterMode provides eInkImageFilterMode) {
+        when (layoutMode) {
+            ReadingLayoutMode.CONTINUOUS_SCROLL -> ContinuousCanvas(
+                sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
+                decorations, gestures, scrollRequests, onVisibleElementChanged, modifier, resumedElementId, eInkOptimized, onClearResumeHighlight,
+                onActiveElementVisible, isFollowingNarration, onFollowingNarrationChanged,
+                backgroundColor, pageProgressionDirection, onCurrentPageHasImageChanged,
+            )
+            ReadingLayoutMode.PAGED -> PagedCanvas(
+                sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
+                decorations, gestures, scrollRequests, onVisibleElementChanged, onPageChanged, pageTurnAnimation, eInkOptimized, twoPageViewMode, backgroundColor, modifier,
+                resumedElementId, onClearResumeHighlight, onActiveElementVisible, currentOnSpreadGutter,
+                isFollowingNarration, onFollowingNarrationChanged, narrationProgress,
+                fontFamilyName, customFontUri, pageProgressionDirection, onCurrentPageHasImageChanged,
+                comicReadingMode, chromeVisible, isComicBook,
+            )
+        }
     }
 }
 
@@ -185,12 +268,27 @@ private fun ContinuousCanvas(
     onActiveElementVisible: (Boolean) -> Unit,
     isFollowingNarration: Boolean,
     onFollowingNarrationChanged: (Boolean) -> Unit,
+    backgroundColor: Color,
+    pageProgressionDirection: String,
+    onCurrentPageHasImageChanged: (Boolean) -> Unit,
 ) {
     val density = LocalDensity.current
     val listState = rememberLazyListState()
     val indexById = remember(sentences) { sentences.withIndex().associate { it.value.elementId to it.index } }
     val currentOnVisible by rememberUpdatedState(onVisibleElementChanged)
+    val currentOnImageChanged by rememberUpdatedState(onCurrentPageHasImageChanged)
     var initialAnchorScrolled by remember(sentences) { mutableStateOf(false) }
+
+    val visibleHasImage by remember(sentences, listState) {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.any { info ->
+                sentences.getOrNull(info.index)?.hasImage == true
+            }
+        }
+    }
+    LaunchedEffect(visibleHasImage) {
+        currentOnImageChanged(visibleHasImage)
+    }
 
     LaunchedEffect(sentences) {
         if (sentences.isNotEmpty()) {
@@ -274,6 +372,11 @@ private fun ContinuousCanvas(
             horizontalMarginPx
         }
 
+        val isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk
+        val isColorEInk = DeviceProfile.isCurrentDeviceColorEInk
+        val isDarkPage = backgroundColor.luminance() < 0.4f
+        val isRtlComic = pageProgressionDirection.equals("rtl", ignoreCase = true)
+
         LazyColumn(
             state = listState,
             modifier = Modifier.fillMaxSize(),
@@ -288,29 +391,47 @@ private fun ContinuousCanvas(
             verticalArrangement = Arrangement.spacedBy(with(density) { paragraphSpacingPx.toDp() }),
         ) {
             itemsIndexed(sentences, key = { _, s -> s.elementId }) { index, sentence ->
-                if (sentence.text.isBlank()) return@itemsIndexed
+                if (!sentence.hasContent) return@itemsIndexed
                 if (sentence.isChapterStart && index > 0) {
                     Spacer(Modifier.height(28.dp))
                 }
-                val selection = decorations.selection?.takeIf { it.sentence.elementId == sentence.elementId }?.range
-                ReaderTextBlock(
-                    sentence = sentence,
-                    text = ReaderTextLogic.annotate(
-                        sentence.text,
-                        decorations.marks[sentence.elementId].orEmpty(),
-                        selection,
-                        decorations.selectionColor,
-                    ),
-                    textOffset = 0,
-                    style = style,
-                    isActive = sentence.elementId == activeElementId,
-                    activeColor = activeColor,
-                    selection = selection,
-                    gestures = gestures,
-                    isBookmarked = sentence.elementId in decorations.bookmarked,
-                    isResumed = isSentenceResumed(sentence.elementId, resumedElementId),
-                    isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk,
-                )
+                if (sentence.hasImage) {
+                    val itemZoom = remember(sentence.elementId) { ComicZoomState() }
+                    ReaderImageBlock(
+                        sentence = sentence,
+                        isFullPage = false,
+                        isEInk = isEInk,
+                        isColorEInk = isColorEInk,
+                        isDarkPage = isDarkPage,
+                        zoomState = itemZoom,
+                        isRtl = isRtlComic,
+                        pageGestures = gestures,
+                        inlineMaxHeightPx = with(density) {
+                            if (sentence.fillsPage) 560.dp.toPx() else 360.dp.toPx()
+                        },
+                    )
+                }
+                if (sentence.text.isNotBlank()) {
+                    val selection = decorations.selection?.takeIf { it.sentence.elementId == sentence.elementId }?.range
+                    ReaderTextBlock(
+                        sentence = sentence,
+                        text = ReaderTextLogic.annotate(
+                            sentence.text,
+                            decorations.marks[sentence.elementId].orEmpty(),
+                            selection,
+                            decorations.selectionColor,
+                        ),
+                        textOffset = 0,
+                        style = style,
+                        isActive = sentence.elementId == activeElementId,
+                        activeColor = activeColor,
+                        selection = selection,
+                        gestures = gestures,
+                        isBookmarked = sentence.elementId in decorations.bookmarked,
+                        isResumed = isSentenceResumed(sentence.elementId, resumedElementId),
+                        isEInk = isEInk,
+                    )
+                }
             }
         }
     }
@@ -345,6 +466,11 @@ private fun PagedCanvas(
     narrationProgress: () -> Float,
     fontFamilyName: String? = null,
     customFontUri: String? = null,
+    pageProgressionDirection: String = "ltr",
+    onCurrentPageHasImageChanged: (Boolean) -> Unit = {},
+    comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
+    chromeVisible: Boolean = false,
+    isComicBook: Boolean = false,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -359,11 +485,21 @@ private fun PagedCanvas(
     val topPaddingPx = with(density) { PageTopPadding.toPx() }
     val bottomPaddingPx = with(density) { PageBottomPadding.toPx() }
     val blockPaddingPx = with(density) { BlockHorizontalPadding.toPx() }
+    val defaultInlineImageHeightPx = with(density) { 260.dp.toPx() }
+    val footnoteChipPx = footnoteChipHeightPx(density)
+    val isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk
+    val isColorEInk = DeviceProfile.isCurrentDeviceColorEInk
+    val isDarkPage = backgroundColor.luminance() < 0.4f
+    val isRtlComic = pageProgressionDirection.equals("rtl", ignoreCase = true)
+    SideEffect { HardwareKeyDispatcher.isRtl = isRtlComic }
+    DisposableEffect(Unit) { onDispose { HardwareKeyDispatcher.isRtl = false } }
+    val currentOnCurrentPageHasImageChanged by rememberUpdatedState(onCurrentPageHasImageChanged)
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val pageWidthPx = constraints.maxWidth
         val pageHeightPx = constraints.maxHeight - topPaddingPx - bottomPaddingPx
-        val isDualPage = shouldDisplayDualPage(
+        val isGuidedComicMode = comicReadingMode == ComicReadingMode.GUIDED_PANELS && isComicBook
+        val isDualPage = !isGuidedComicMode && shouldDisplayDualPage(
             mode = twoPageViewMode,
             widthDp = maxWidth.value,
             heightDp = maxHeight.value,
@@ -401,7 +537,7 @@ private fun PagedCanvas(
                 return@produceState
             }
 
-            val startTime = System.currentTimeMillis()
+            val startTime = ReaderPerfTracker.nowMs()
             val contentFingerprint = withContext(Dispatchers.Default) {
                 ReaderPaginationCache.computeContentFingerprint(sentences)
             }
@@ -423,6 +559,7 @@ private fun PagedCanvas(
                 textAlign = style.textAlign?.toString() ?: "Start",
                 hyphens = style.hyphens?.toString() ?: "None",
                 lineBreak = style.lineBreak?.toString() ?: "Simple",
+                localeTags = (style.localeList ?: LocaleList.current).toLanguageTags(),
                 appVersionCode = BuildConfig.VERSION_CODE.toLong(),
                 buildFingerprint = Build.FINGERPRINT,
             )
@@ -434,7 +571,7 @@ private fun PagedCanvas(
             }
 
             if (cached != null) {
-                val durationMs = System.currentTimeMillis() - startTime
+                val durationMs = (ReaderPerfTracker.nowMs() - startTime).coerceAtLeast(0L)
                 ReaderPerfTracker.logPagination(durationMs, hit = true)
                 value = cached
                 ReaderPerfTracker.logFirstPagesReady()
@@ -455,12 +592,22 @@ private fun PagedCanvas(
                         0,
                     )
                     chunk.map { sentence ->
-                        measureSentence(workerMeasurer, sentence, style, textWidthPx)
+                        measureSentence(
+                            measurer = workerMeasurer,
+                            sentence = sentence,
+                            style = style,
+                            textWidthPx = textWidthPx,
+                            pageHeightPx = pageHeightPx,
+                            defaultInlineImageHeightPx = defaultInlineImageHeightPx,
+                            paragraphSpacingPx = paragraphSpacingPx,
+                            footnoteChipPx = footnoteChipPx,
+                            density = density.density,
+                        )
                     }
                 }
             }
 
-            val durationMs = System.currentTimeMillis() - startTime
+            val durationMs = (ReaderPerfTracker.nowMs() - startTime).coerceAtLeast(0L)
             ReaderPerfTracker.logPagination(durationMs, hit = false)
             value = computedPages
             ReaderPerfTracker.logFirstPagesReady()
@@ -480,12 +627,61 @@ private fun PagedCanvas(
         val spreadCount = if (isDualPage) ReaderPaginator.spreadCount(current.size) else current.size
         val pagerState = rememberPagerState { spreadCount }
         var curlSpreadIndex by remember { mutableIntStateOf(0) }
+        val zoomStatesBySpread = remember(current, isDualPage) { mutableMapOf<Int, ComicZoomState>() }
+        val zoomStateFor: (Int) -> ComicZoomState = remember(zoomStatesBySpread) {
+            { idx -> zoomStatesBySpread.getOrPut(idx) { ComicZoomState() } }
+        }
+        val entryEdges = remember(current, isDualPage) { GuidedEntryEdgeTracker() }
+        val inlineMaxImageHeightPx = (pageHeightPx * 0.72f).coerceAtLeast(120f)
 
         // Central spread reader
         val currentSpread = if (effectiveAnimation == PageTurnAnimation.CURL) {
             curlSpreadIndex
         } else {
             pagerState.currentPage
+        }
+        val activeZoom = zoomStateFor(currentSpread)
+
+        // Any mode toggle clears pending backward entry edges so switching to Guided always starts at panel 1.
+        LaunchedEffect(isGuidedComicMode) {
+            entryEdges.clearAll()
+            if (isGuidedComicMode) {
+                activeZoom.focusEdge(fromEnd = false)
+            } else {
+                activeZoom.reset()
+            }
+        }
+
+        LaunchedEffect(currentSpread, isGuidedComicMode) {
+            entryEdges.retainOnly(currentSpread)
+            val iterator = zoomStatesBySpread.keys.iterator()
+            while (iterator.hasNext()) {
+                val key = iterator.next()
+                if (abs(key - currentSpread) > 3) {
+                    iterator.remove()
+                }
+            }
+            if (!isGuidedComicMode) {
+                activeZoom.reset()
+            }
+        }
+
+        // Pre-detect panels on current and adjacent comic pages off the main thread for instant transitions.
+        LaunchedEffect(currentSpread, current, isGuidedComicMode, isRtlComic) {
+            if (!isGuidedComicMode || isDualPage) return@LaunchedEffect
+            val indicesToScan = listOf(currentSpread, currentSpread + 1, currentSpread - 1)
+                .filter { it in current.indices }
+            withContext(Dispatchers.Default) {
+                for (idx in indicesToScan) {
+                    val pageItem = current[idx]
+                    if (pageItem.isFullPageImagePage) {
+                        val imagePath = pageItem.fragments.firstOrNull()?.sentence?.imagePath
+                        if (!imagePath.isNullOrBlank()) {
+                            ComicPanelDetector.detectPanelsFromFile(File(imagePath), isRtlComic)
+                        }
+                    }
+                }
+            }
         }
 
         // The paragraph at the top of the current page: kept across re-pagination (font/size/width changes).
@@ -534,12 +730,14 @@ private fun PagedCanvas(
         val currentIsFollowing by rememberUpdatedState(isFollowingNarration)
         val currentNarrationProgress by rememberUpdatedState(narrationProgress)
 
-        val isActiveVisible by remember(current, isDualPage, effectiveAnimation) {
+        val narrationIndex = remember(current) { current?.let(::NarrationPageIndex) }
+
+        val isActiveVisible by remember(narrationIndex, isDualPage, effectiveAnimation) {
             derivedStateOf {
                 val elementId = currentActiveElementId
                 if (elementId == null) true
                 else {
-                    val targetPage = ReaderPaginator.pageForNarration(current, elementId, currentNarrationProgress())
+                    val targetPage = narrationIndex?.pageForNarration(elementId, currentNarrationProgress())
                     if (targetPage == null) true
                     else {
                         val targetSpread = if (isDualPage) targetPage / 2 else targetPage
@@ -563,7 +761,7 @@ private fun PagedCanvas(
             snapshotFlow {
                 val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                 val inProgress = if (effectiveAnimation == PageTurnAnimation.CURL) isCurling else (pagerState.isScrollInProgress || isCurling)
-                val targetPage = ReaderPaginator.pageForNarration(current, currentActiveElementId, currentNarrationProgress())
+                val targetPage = narrationIndex?.pageForNarration(currentActiveElementId, currentNarrationProgress())
                 Triple(spread, inProgress, targetPage?.let { if (isDualPage) it / 2 else it })
             }
                 .distinctUntilChanged()
@@ -580,7 +778,9 @@ private fun PagedCanvas(
 
         // Initial restore: navigates to the saved reading position without blocking the spread observer.
         LaunchedEffect(current, isDualPage) {
-            val targetPage = ReaderPaginator.pageOf(current, anchorElementId ?: initialAnchorElementId ?: activeElementId) ?: 0
+            val targetPage = (anchorElementId ?: initialAnchorElementId ?: activeElementId)?.let {
+                narrationIndex?.pageOf(it)
+            } ?: 0
             val targetSpread = if (isDualPage) targetPage / 2 else targetPage
             val clamped = targetSpread.coerceIn(0, (spreadCount - 1).coerceAtLeast(0))
             if (effectiveAnimation == PageTurnAnimation.CURL) {
@@ -598,10 +798,12 @@ private fun PagedCanvas(
                 .distinctUntilChanged()
                 .collect { spreadIndex ->
                     val visiblePage = if (isDualPage) spreadIndex * 2 else spreadIndex
+                    val visiblePages = (visiblePage until visiblePage + if (isDualPage) 2 else 1)
+                        .mapNotNull { current.getOrNull(it) }
+                    currentOnCurrentPageHasImageChanged(visiblePages.any { it.hasImages })
                     // The first paragraph that starts on screen: one continued from the previous page
                     // belongs to that page, so it would send restores and narration back a page.
-                    val onScreen = (visiblePage until visiblePage + if (isDualPage) 2 else 1)
-                        .flatMap { current.getOrNull(it)?.fragments.orEmpty() }
+                    val onScreen = visiblePages.flatMap { it.fragments }
                     anchorElementId = (onScreen.firstOrNull { it.start == 0 } ?: onScreen.firstOrNull())?.sentence?.elementId
                     currentOnVisible(anchorElementId)
                     currentOnPage(visiblePage, current.size)
@@ -639,7 +841,7 @@ private fun PagedCanvas(
                 if (!following || elementId == null) {
                     null
                 } else {
-                    val targetPage = ReaderPaginator.pageForNarration(current, elementId, currentNarrationProgress())
+                    val targetPage = narrationIndex?.pageForNarration(elementId, currentNarrationProgress())
                     targetPage?.let { if (isDualPage) it / 2 else it }
                 }
             }
@@ -662,40 +864,70 @@ private fun PagedCanvas(
                         if (!currentIsFollowing) return@collect
                         val currentSpreadNow = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                         if (targetSpread != currentSpreadNow) {
+                            entryEdges.clearAll()
+                            if (isGuidedComicMode) {
+                                zoomStateFor(targetSpread).focusEdge(fromEnd = false)
+                            }
                             goToSpread(targetSpread, effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER)
                         }
                     }
                 }
         }
 
-        LaunchedEffect(scrollRequests, current, effectiveAnimation, isDualPage, spreadCount) {
+        LaunchedEffect(scrollRequests, current, effectiveAnimation, isDualPage, spreadCount, isGuidedComicMode) {
             scrollRequests.collect { target ->
                 onFollowingNarrationChanged(!target.pauseAutoFollow)
-                ReaderPaginator.pageOf(current, target.elementId)?.let { targetPage ->
+                narrationIndex?.pageOf(target.elementId)?.let { targetPage ->
                     val targetSpread = if (isDualPage) targetPage / 2 else targetPage
+                    entryEdges.clearAll()
+                    if (isGuidedComicMode) {
+                        zoomStateFor(targetSpread).focusEdge(fromEnd = false)
+                    }
                     goToSpread(targetSpread, effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER)
                 }
             }
         }
 
-        LaunchedEffect(pagerState, spreadCount, effectiveAnimation) {
-            if (effectiveAnimation == PageTurnAnimation.CURL) return@LaunchedEffect
-            HardwareKeyDispatcher.pageTurnEvents.collect { delta ->
-                val target = (pagerState.currentPage + delta).coerceIn(0, spreadCount - 1)
-                if (target != pagerState.currentPage) {
+        val prepareGuidedTarget: (Int, Boolean) -> Unit = { target, fromEnd ->
+            entryEdges.recordExplicitStep(target, isBackward = fromEnd)
+            zoomStateFor(target).focusEdge(fromEnd = fromEnd)
+        }
+
+        val stepGuidedOrTurn: (Int, Boolean) -> Unit = { delta, animate ->
+            val zoom = zoomStateFor(currentSpread)
+            val handledInPage = !isDualPage &&
+                zoom.isPanelStepActive &&
+                zoom.stepPanel(delta, isRtl = isRtlComic)
+            if (handledInPage) {
+                try {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                } catch (_: Exception) {}
+            } else {
+                val target = (currentSpread + delta).coerceIn(0, spreadCount - 1)
+                if (target != currentSpread) {
                     onFollowingNarrationChanged(false)
                     try {
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     } catch (_: Exception) {}
                     onClearResumeHighlight()
-                    goToSpread(target, effectiveAnimation != PageTurnAnimation.NONE)
+                    if (isGuidedComicMode) {
+                        prepareGuidedTarget(target, delta < 0)
+                    }
+                    goToSpread(target, animate)
                 }
+            }
+        }
+
+        LaunchedEffect(pagerState, spreadCount, effectiveAnimation, activeZoom, isRtlComic, isDualPage, isGuidedComicMode) {
+            if (effectiveAnimation == PageTurnAnimation.CURL) return@LaunchedEffect
+            HardwareKeyDispatcher.pageTurnEvents.collect { delta ->
+                stepGuidedOrTurn(delta, effectiveAnimation != PageTurnAnimation.NONE)
             }
         }
 
         val currentDecorations by rememberUpdatedState(decorations)
         // Left/right fifths of the screen turn pages; the middle keeps the normal tap behavior.
-        val pageGestures = remember(gestures, currentSpread, pageWidthPx, effectiveAnimation, spreadCount) {
+        val pageGestures = remember(gestures, currentSpread, pageWidthPx, effectiveAnimation, spreadCount, activeZoom, isRtlComic, isDualPage, isGuidedComicMode) {
             object : ReaderTextGestures by gestures {
                 override fun onTap(positionInWindow: Offset) {
                     val zone = pageTurnZone(positionInWindow.x, pageWidthPx.toFloat())
@@ -703,18 +935,19 @@ private fun PagedCanvas(
                         gestures.onTap(positionInWindow)
                         return
                     }
-                    val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
-                    val target = (spread + zone).coerceIn(0, spreadCount - 1)
-                    if (target != spread) {
-                        onFollowingNarrationChanged(false)
-                        try {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        } catch (_: Exception) {}
-                        onClearResumeHighlight()
-                        goToSpread(target, effectiveAnimation != PageTurnAnimation.NONE)
-                    }
+                    val turnDelta = resolvePageTurnDelta(zone, isRtlComic)
+                    stepGuidedOrTurn(turnDelta, effectiveAnimation != PageTurnAnimation.NONE)
                 }
             }
+        }
+
+        val guidedSwipeHandler: ((Int) -> Unit)? = if (isGuidedComicMode) {
+            { direction ->
+                val turnDelta = resolvePageTurnDelta(direction, isRtlComic)
+                stepGuidedOrTurn(turnDelta, effectiveAnimation != PageTurnAnimation.NONE)
+            }
+        } else {
+            null
         }
 
         if (effectiveAnimation == PageTurnAnimation.CURL) {
@@ -741,25 +974,36 @@ private fun PagedCanvas(
                 gutterDp = gutterDp,
                 backgroundColor = backgroundColor,
                 foldable = foldable,
-                isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk,
+                isEInk = isEInk,
                 onClearResumeHighlight = onClearResumeHighlight,
                 haptic = haptic,
                 hardwareKeyEvents = HardwareKeyDispatcher.pageTurnEvents,
                 resumedElementId = resumedElementId,
+                comicZoomState = activeZoom,
+                isRtlComic = isRtlComic,
+                isColorEInk = isColorEInk,
+                inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                isGuidedComicMode = isGuidedComicMode,
+                consumeEnterFromEndFor = { idx -> entryEdges.consume(idx) },
+                onPrepareGuidedTarget = prepareGuidedTarget,
+                zoomStateProvider = zoomStateFor,
+                onGuidedSwipe = guidedSwipeHandler,
                 modifier = Modifier.fillMaxSize(),
             )
         } else {
             val hasActiveSelection = currentDecorations.selection != null
             val currentHasSelection by rememberUpdatedState(hasActiveSelection)
+            val allowSwipePageTurn = isDualPage || !activeZoom.isPanelStepActive
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = effectiveAnimation != PageTurnAnimation.NONE,
+                reverseLayout = isRtlComic,
+                userScrollEnabled = effectiveAnimation != PageTurnAnimation.NONE && allowSwipePageTurn,
                 modifier = Modifier
                     .fillMaxSize()
                     .clipToBounds()
                     .then(
-                        if (effectiveAnimation == PageTurnAnimation.NONE && shouldAllowHorizontalPageTurnDrag(hasActiveSelection)) {
-                            Modifier.pointerInput(spreadCount, hasActiveSelection) {
+                        if (effectiveAnimation == PageTurnAnimation.NONE && shouldAllowHorizontalPageTurnDrag(hasActiveSelection) && allowSwipePageTurn) {
+                            Modifier.pointerInput(spreadCount, hasActiveSelection, isRtlComic) {
                                 var totalDrag = 0f
                                 val swipeThreshold = 36.dp.toPx()
                                 var handled = false
@@ -771,7 +1015,7 @@ private fun PagedCanvas(
                                     onDragEnd = {
                                         if (currentHasSelection) return@detectHorizontalDragGestures
                                         if (!handled && kotlin.math.abs(totalDrag) > swipeThreshold) {
-                                            val delta = if (totalDrag < 0f) 1 else -1
+                                            val delta = resolvePageTurnDelta(if (totalDrag < 0f) 1 else -1, isRtlComic)
                                             val target = (pagerState.currentPage + delta).coerceIn(0, spreadCount - 1)
                                             if (target != pagerState.currentPage) {
                                                 onFollowingNarrationChanged(false)
@@ -793,7 +1037,7 @@ private fun PagedCanvas(
                                         totalDrag += dragAmount
                                         if (!handled && kotlin.math.abs(totalDrag) > swipeThreshold * 2) {
                                             handled = true
-                                            val delta = if (totalDrag < 0f) 1 else -1
+                                            val delta = resolvePageTurnDelta(if (totalDrag < 0f) 1 else -1, isRtlComic)
                                             val target = (pagerState.currentPage + delta).coerceIn(0, spreadCount - 1)
                                             if (target != pagerState.currentPage) {
                                                 onFollowingNarrationChanged(false)
@@ -814,12 +1058,15 @@ private fun PagedCanvas(
                 var pageOrigin by remember { mutableStateOf(Offset.Zero) }
                 val pageOffset = pagerState.getOffsetDistanceInPages(spreadIndex).coerceIn(-1f, 1f)
                 val spreadZIndex = if (pageOffset <= 0f) 2f else 1f
-                val isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk
                 if (isDualPage) {
-                    val leftPageIndex = spreadIndex * 2
-                    val rightPageIndex = spreadIndex * 2 + 1
-                    val leftPage = current[leftPageIndex]
+                    val (leftPageIndex, rightPageIndex) = dualSpreadPageIndices(spreadIndex, isRtlComic)
+                    val leftPage = current.getOrNull(leftPageIndex)
                     val rightPage = current.getOrNull(rightPageIndex)
+                    val isComicSpread = leftPage?.isFullPageImagePage == true || rightPage?.isFullPageImagePage == true
+                    val effectiveOuterMargin = if (isComicSpread) 4.dp else with(density) { (effectiveMarginPx - blockPaddingPx).toDp() }
+                    val effectiveGutter = if (isComicSpread && !foldable.isBookPosture) 0.dp else gutterDp
+                    val effectiveTopPad = if (isComicSpread) 4.dp else PageTopPadding
+                    val effectiveBottomPad = if (isComicSpread) 28.dp else PageBottomPadding
 
                     Box(
                         modifier = Modifier
@@ -827,23 +1074,23 @@ private fun PagedCanvas(
                             .background(backgroundColor)
                             .zIndex(spreadZIndex)
                     ) {
-                        SpreadCreaseSpine(
-                            foldable = foldable,
-                            gutterDp = gutterDp,
-                            isDark = backgroundColor.luminance() < 0.5f,
-                            isEInk = isEInk,
-                            modifier = Modifier.fillMaxSize(),
-                        )
+                        if (!isComicSpread) {
+                            SpreadCreaseSpine(
+                                foldable = foldable,
+                                gutterDp = gutterDp,
+                                isDark = backgroundColor.luminance() < 0.5f,
+                                isEInk = isEInk,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
 
                         Row(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .onGloballyPositioned { pageOrigin = it.positionInWindow() }
                                 .pointerInput(pageGestures) { detectTapGestures { pageGestures.onTap(it + pageOrigin) } }
-                                .padding(
-                                    horizontal = with(density) { (effectiveMarginPx - blockPaddingPx).toDp() },
-                                )
-                                .padding(top = PageTopPadding, bottom = PageBottomPadding),
+                                .padding(horizontal = effectiveOuterMargin)
+                                .padding(top = effectiveTopPad, bottom = effectiveBottomPad),
                             verticalAlignment = Alignment.Top,
                         ) {
                             Box(
@@ -852,39 +1099,59 @@ private fun PagedCanvas(
                                     .fillMaxHeight()
                                     .graphicsLayer {
                                         if (effectiveAnimation == PageTurnAnimation.COVER) {
-                                            applyLeftPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat())
+                                            if (isRtlComic) {
+                                                applyRightPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat(), isRtl = true)
+                                            } else {
+                                                applyLeftPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat())
+                                            }
                                         }
                                     }
                             ) {
-                                PageContent(
-                                    page = leftPage,
-                                    decorations = currentDecorations,
-                                    style = style,
-                                    activeElementId = activeElementId,
-                                    activeColor = activeColor,
-                                    pageGestures = pageGestures,
-                                    paragraphSpacingPx = paragraphSpacingPx,
-                                    density = density,
-                                    resumedElementId = resumedElementId,
-                                    isEInk = isEInk,
+                                if (leftPage != null) {
+                                    val leftZoom = remember(spreadIndex, "left") { ComicZoomState() }
+                                    PageContent(
+                                        page = leftPage,
+                                        decorations = currentDecorations,
+                                        style = style,
+                                        activeElementId = activeElementId,
+                                        activeColor = activeColor,
+                                        pageGestures = pageGestures,
+                                        paragraphSpacingPx = paragraphSpacingPx,
+                                        density = density,
+                                        resumedElementId = resumedElementId,
+                                        isEInk = isEInk,
+                                        isColorEInk = isColorEInk,
+                                        isDarkPage = isDarkPage,
+                                        comicZoomState = leftZoom,
+                                        isRtlComic = isRtlComic,
+                                        imageAlignment = if (leftPage.isFullPageImagePage) Alignment.CenterEnd else Alignment.Center,
+                                        inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                                    )
+                                }
+                            }
+                            if (effectiveGutter > 0.dp) {
+                                Spacer(
+                                    Modifier
+                                        .width(effectiveGutter)
+                                        .fillMaxHeight()
                                 )
                             }
-                            Spacer(
-                                Modifier
-                                    .width(gutterDp)
-                                    .fillMaxHeight()
-                            )
                             Box(
                                 Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
                                     .graphicsLayer {
                                         if (effectiveAnimation == PageTurnAnimation.COVER) {
-                                            applyRightPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat())
+                                            if (isRtlComic) {
+                                                applyLeftPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat(), isRtl = true)
+                                            } else {
+                                                applyRightPageSpreadAnimation(effectiveAnimation, pageOffset, density, pageWidthPx.toFloat())
+                                            }
                                         }
                                     }
                             ) {
                                 if (rightPage != null) {
+                                    val rightZoom = remember(spreadIndex, "right") { ComicZoomState() }
                                     PageContent(
                                         page = rightPage,
                                         decorations = currentDecorations,
@@ -896,12 +1163,24 @@ private fun PagedCanvas(
                                         density = density,
                                         resumedElementId = resumedElementId,
                                         isEInk = isEInk,
+                                        isColorEInk = isColorEInk,
+                                        isDarkPage = isDarkPage,
+                                        comicZoomState = rightZoom,
+                                        isRtlComic = isRtlComic,
+                                        imageAlignment = if (rightPage.isFullPageImagePage) Alignment.CenterStart else Alignment.Center,
+                                        inlineMaxImageHeightPx = inlineMaxImageHeightPx,
                                     )
                                 }
                             }
                         }
                     }
                 } else {
+                    val pageItem = current[spreadIndex]
+                    val isFullComic = pageItem.isFullPageImagePage
+                    val effectiveHorizontalPad = if (isFullComic) 0.dp else with(density) { (effectiveMarginPx - blockPaddingPx).toDp() }
+                    val effectiveTopPad = if (isFullComic) 4.dp else PageTopPadding
+                    val effectiveBottomPad = if (isFullComic) 28.dp else PageBottomPadding
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
@@ -913,6 +1192,7 @@ private fun PagedCanvas(
                                     pageOffset = pageOffset,
                                     density = density,
                                     width = size.width,
+                                    isRtl = isRtlComic,
                                 )
                             }
                             .onGloballyPositioned { pageOrigin = it.positionInWindow() }
@@ -921,14 +1201,13 @@ private fun PagedCanvas(
                                     pageGestures.onTap(offset + pageOrigin)
                                 }
                             }
-                            .padding(
-                                horizontal = with(density) { (effectiveMarginPx - blockPaddingPx).toDp() },
-                            )
-                            .padding(top = PageTopPadding, bottom = PageBottomPadding),
+                            .padding(horizontal = effectiveHorizontalPad)
+                            .padding(top = effectiveTopPad, bottom = effectiveBottomPad),
                         verticalArrangement = Arrangement.spacedBy(with(density) { paragraphSpacingPx.toDp() }),
                     ) {
+                        val pageZoom = zoomStateFor(spreadIndex)
                         PageContent(
-                            page = current[spreadIndex],
+                            page = pageItem,
                             decorations = currentDecorations,
                             style = style,
                             activeElementId = activeElementId,
@@ -937,11 +1216,47 @@ private fun PagedCanvas(
                             paragraphSpacingPx = paragraphSpacingPx,
                             density = density,
                             resumedElementId = resumedElementId,
-                            isEInk = eInkOptimized || DeviceProfile.isCurrentDeviceEInk,
+                            isEInk = isEInk,
+                            isColorEInk = isColorEInk,
+                            isDarkPage = isDarkPage,
+                            comicZoomState = pageZoom,
+                            isRtlComic = isRtlComic,
+                            imageAlignment = Alignment.Center,
+                            inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                            isGuidedComicMode = isGuidedComicMode,
+                            consumeEnterFromEnd = { entryEdges.consume(spreadIndex) },
+                            onGuidedSwipe = guidedSwipeHandler,
+                            showInternalZoomPill = !isGuidedComicMode,
                         )
                     }
                 }
             }
+        }
+
+        val currentPageItem = if (!isDualPage) current.getOrNull(currentSpread) else null
+        if (isGuidedComicMode && currentPageItem?.isFullPageImagePage == true) {
+            val leftDelta = resolvePageTurnDelta(-1, isRtlComic)
+            val rightDelta = resolvePageTurnDelta(1, isRtlComic)
+            ComicGuidedHudOverlay(
+                pageIndex = currentSpread,
+                pageCount = current.size,
+                panelNumber = activeZoom.currentGuidedPanelNumber,
+                totalPanels = activeZoom.detectedPanels.size,
+                isPeekingFullPage = activeZoom.isPeekingFullPage,
+                isRtl = isRtlComic,
+                isEInk = isEInk,
+                isDarkPage = isDarkPage,
+                chromeVisible = chromeVisible,
+                canStepLeft = canStepGuidedComic(leftDelta, currentSpread, spreadCount, activeZoom),
+                canStepRight = canStepGuidedComic(rightDelta, currentSpread, spreadCount, activeZoom),
+                onStepLeft = { stepGuidedOrTurn(leftDelta, effectiveAnimation != PageTurnAnimation.NONE) },
+                onStepRight = { stepGuidedOrTurn(rightDelta, effectiveAnimation != PageTurnAnimation.NONE) },
+                onToggleFullPagePeek = { activeZoom.toggleFullPagePeek() },
+                modifier = Modifier.fillMaxSize(),
+                panelRangeEnd = activeZoom.activeShot?.takeIf { it.isGroup }?.let { it.lastPanel + 1 },
+                subStep = (activeZoom.activeShot?.subStep ?: 0) + 1,
+                subStepCount = activeZoom.activeShot?.subStepCount ?: 1,
+            )
         }
     }
 }
@@ -958,7 +1273,40 @@ internal fun PageContent(
     density: androidx.compose.ui.unit.Density,
     resumedElementId: String? = null,
     isEInk: Boolean = false,
+    isColorEInk: Boolean = false,
+    isDarkPage: Boolean = false,
+    comicZoomState: ComicZoomState = remember { ComicZoomState() },
+    isRtlComic: Boolean = false,
+    imageAlignment: Alignment = Alignment.Center,
+    inlineMaxImageHeightPx: Float? = null,
+    isGuidedComicMode: Boolean = false,
+    consumeEnterFromEnd: () -> Boolean = { false },
+    onGuidedSwipe: ((direction: Int) -> Unit)? = null,
+    showInternalZoomPill: Boolean = true,
 ) {
+    if (page.isFullPageImagePage) {
+        val fragment = page.fragments.first()
+        Box(modifier = Modifier.fillMaxSize()) {
+            ReaderImageBlock(
+                sentence = fragment.sentence,
+                isFullPage = true,
+                isEInk = isEInk,
+                isColorEInk = isColorEInk,
+                isDarkPage = isDarkPage,
+                zoomState = comicZoomState,
+                isRtl = isRtlComic,
+                pageGestures = pageGestures,
+                imageAlignment = imageAlignment,
+                isGuidedMode = isGuidedComicMode,
+                consumeEnterFromEnd = consumeEnterFromEnd,
+                onGuidedSwipe = onGuidedSwipe,
+                showInternalZoomPill = showInternalZoomPill,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        return
+    }
+
     Column(
         modifier = Modifier.fillMaxSize(),
         verticalArrangement = Arrangement.spacedBy(with(density) { paragraphSpacingPx.toDp() }),
@@ -966,26 +1314,45 @@ internal fun PageContent(
         page.fragments.forEach { fragment ->
             val id = fragment.sentence.elementId
             val selection = decorations.selection?.takeIf { it.sentence.elementId == id }?.range
-            ReaderTextBlock(
-                sentence = fragment.sentence,
-                text = ReaderTextLogic.annotate(
-                    fragment.text,
-                    decorations.marks[id].orEmpty(),
-                    selection,
-                    decorations.selectionColor,
-                    offset = fragment.start,
-                ),
-                textOffset = fragment.start,
-                style = style,
-                isActive = id == activeElementId,
-                activeColor = activeColor,
-                selection = selection,
-                gestures = pageGestures,
-                isBookmarked = fragment.isParagraphStart && id in decorations.bookmarked,
-                verticalPadding = 0.dp,
-                isResumed = isSentenceResumed(id, resumedElementId),
-                isEInk = isEInk,
-            )
+            if (fragment.hasImage) {
+                ReaderImageBlock(
+                    sentence = fragment.sentence,
+                    isFullPage = false,
+                    isEInk = isEInk,
+                    isColorEInk = isColorEInk,
+                    isDarkPage = isDarkPage,
+                    zoomState = comicZoomState,
+                    isRtl = isRtlComic,
+                    pageGestures = pageGestures,
+                    imageAlignment = Alignment.Center,
+                    inlineMaxHeightPx = inlineMaxImageHeightPx?.let { inlineImageMaxHeightPx(fragment.sentence, it) },
+                    // The width it was measured at.
+                    modifier = Modifier.padding(horizontal = BlockHorizontalPadding),
+                )
+            }
+            if (fragment.text.isNotBlank()) {
+                ReaderTextBlock(
+                    sentence = fragment.sentence,
+                    text = ReaderTextLogic.annotate(
+                        fragment.text,
+                        decorations.marks[id].orEmpty(),
+                        selection,
+                        decorations.selectionColor,
+                        offset = fragment.start,
+                    ),
+                    textOffset = fragment.start,
+                    style = style,
+                    isActive = id == activeElementId,
+                    activeColor = activeColor,
+                    selection = selection,
+                    gestures = pageGestures,
+                    isBookmarked = fragment.isParagraphStart && id in decorations.bookmarked,
+                    verticalPadding = 0.dp,
+                    isResumed = isSentenceResumed(id, resumedElementId),
+                    isEInk = isEInk,
+                    showFootnote = fragment.showsFootnote,
+                )
+            }
         }
     }
 }
@@ -997,6 +1364,7 @@ private fun GraphicsLayerScope.applyPageAnimation(
     pageOffset: Float,
     density: androidx.compose.ui.unit.Density,
     width: Float,
+    isRtl: Boolean = false,
 ) {
     if (kotlin.math.abs(pageOffset) >= 0.999f) {
         alpha = 0f
@@ -1008,6 +1376,7 @@ private fun GraphicsLayerScope.applyPageAnimation(
         renderEffect = null
         return
     }
+    val xSign = if (isRtl) -1f else 1f
     when (effectiveAnimation) {
         PageTurnAnimation.NONE -> {
             alpha = 1f
@@ -1033,13 +1402,13 @@ private fun GraphicsLayerScope.applyPageAnimation(
             scaleY = 1f
             renderEffect = null
             if (pageOffset < 0f) {
-                // Current page sliding off to the left over stationary page beneath
+                // Current page sliding off over stationary page beneath
                 translationX = 0f
                 shadowElevation = (kotlin.math.abs(pageOffset) * 14f) * density.density
                 alpha = 1f
             } else if (pageOffset > 0f) {
                 // Incoming page stays stationary underneath
-                translationX = -pageOffset * width
+                translationX = -pageOffset * width * xSign
                 shadowElevation = 0f
                 alpha = 1f
             } else {
@@ -1056,6 +1425,7 @@ private fun GraphicsLayerScope.applyLeftPageSpreadAnimation(
     pageOffset: Float,
     density: androidx.compose.ui.unit.Density,
     spreadWidth: Float,
+    isRtl: Boolean = false,
 ) {
     if (kotlin.math.abs(pageOffset) >= 0.999f) {
         alpha = 0f
@@ -1064,6 +1434,7 @@ private fun GraphicsLayerScope.applyLeftPageSpreadAnimation(
         shadowElevation = 0f
         return
     }
+    val xSign = if (isRtl) -1f else 1f
     when (effectiveAnimation) {
         PageTurnAnimation.NONE, PageTurnAnimation.SLIDE -> {
             translationX = 0f
@@ -1074,13 +1445,13 @@ private fun GraphicsLayerScope.applyLeftPageSpreadAnimation(
         PageTurnAnimation.COVER, PageTurnAnimation.CURL -> {
             if (pageOffset < 0f) {
                 // Opposite page stays COMPLETELY STATIONARY!
-                translationX = -pageOffset * spreadWidth
+                translationX = -pageOffset * spreadWidth * xSign
                 rotationY = 0f
                 alpha = 1f
                 shadowElevation = 0f
             } else if (pageOffset > 0f) {
                 // Underneath next spread pinned stationary
-                translationX = -pageOffset * spreadWidth
+                translationX = -pageOffset * spreadWidth * xSign
                 rotationY = 0f
                 alpha = 1f
                 shadowElevation = 0f
@@ -1099,6 +1470,7 @@ private fun GraphicsLayerScope.applyRightPageSpreadAnimation(
     pageOffset: Float,
     density: androidx.compose.ui.unit.Density,
     spreadWidth: Float,
+    isRtl: Boolean = false,
 ) {
     if (kotlin.math.abs(pageOffset) >= 0.999f) {
         alpha = 0f
@@ -1107,6 +1479,7 @@ private fun GraphicsLayerScope.applyRightPageSpreadAnimation(
         shadowElevation = 0f
         return
     }
+    val xSign = if (isRtl) -1f else 1f
     when (effectiveAnimation) {
         PageTurnAnimation.NONE, PageTurnAnimation.SLIDE -> {
             translationX = 0f
@@ -1116,15 +1489,15 @@ private fun GraphicsLayerScope.applyRightPageSpreadAnimation(
         }
         PageTurnAnimation.COVER, PageTurnAnimation.CURL -> {
             if (pageOffset < 0f) {
-                // Right leaf slides off to the left over left page
+                // Turning leaf slides off across spine
                 val progress = -pageOffset
-                translationX = -progress * (spreadWidth * 0.5f)
+                translationX = -progress * (spreadWidth * 0.5f) * xSign
                 rotationY = 0f
                 shadowElevation = (progress * 14f) * density.density
                 alpha = (1f - progress * 0.2f).coerceIn(0f, 1f)
             } else if (pageOffset > 0f) {
-                // Next spread's right page stationary underneath
-                translationX = -pageOffset * spreadWidth
+                // Next spread's page stationary underneath
+                translationX = -pageOffset * spreadWidth * xSign
                 rotationY = 0f
                 alpha = 1f
                 shadowElevation = 0f
@@ -1175,7 +1548,57 @@ internal fun pageTurnZone(x: Float, width: Float): Int = when {
     else -> 0
 }
 
+/** Maps a horizontal tap/swipe direction (-1 left, +1 right) to a spread delta for [isRtl]. */
+internal fun resolvePageTurnDelta(direction: Int, isRtl: Boolean): Int =
+    if (isRtl) -direction else direction
+
+/** Returns `(leftPageIndex, rightPageIndex)` for a dual-page spread at [spreadIndex]. */
+internal fun dualSpreadPageIndices(spreadIndex: Int, isRtl: Boolean): Pair<Int, Int> =
+    if (isRtl) (spreadIndex * 2 + 1) to (spreadIndex * 2) else (spreadIndex * 2) to (spreadIndex * 2 + 1)
+
 private fun measureSentence(
+    measurer: TextMeasurer,
+    sentence: ReaderSentenceItem,
+    style: TextStyle,
+    textWidthPx: Int,
+    pageHeightPx: Float,
+    defaultInlineImageHeightPx: Float,
+    paragraphSpacingPx: Float,
+    footnoteChipPx: Float,
+    density: Float = 1f,
+): List<MeasuredLine> {
+    if (sentence.fillsPage) {
+        return listOf(MeasuredLine(0, 0, pageHeightPx, endsMidWord = false))
+    }
+    val imageHeightPx = if (sentence.hasImage) {
+        inlineImageHeightPx(
+            sentence = sentence,
+            widthPx = textWidthPx.toFloat(),
+            maxPx = inlineImageMaxHeightPx(sentence, (pageHeightPx * 0.72f).coerceAtLeast(120f)),
+            unknownSizePx = defaultInlineImageHeightPx,
+            density = density,
+        )
+    } else {
+        0f
+    }
+    val lines = measureTextLines(measurer, sentence, style, textWidthPx).toMutableList()
+    if (lines.isEmpty()) {
+        return if (sentence.hasImage) listOf(MeasuredLine(0, 0, imageHeightPx, endsMidWord = false)) else emptyList()
+    }
+    if (sentence.hasImage) {
+        // The image and the first line are two blocks on the page, with the paragraph gap between them.
+        lines[0] = lines[0].copy(
+            height = imageHeightPx + paragraphSpacingPx + ReaderPaginator.PER_BLOCK_HEIGHT_RESERVE_PX + lines[0].height,
+        )
+    }
+    if (!sentence.footnoteText.isNullOrBlank()) {
+        val lastShown = lines.indexOfLast { it.end > it.start }
+        if (lastShown >= 0) lines[lastShown] = lines[lastShown].copy(height = lines[lastShown].height + footnoteChipPx)
+    }
+    return lines
+}
+
+private fun measureTextLines(
     measurer: TextMeasurer,
     sentence: ReaderSentenceItem,
     style: TextStyle,

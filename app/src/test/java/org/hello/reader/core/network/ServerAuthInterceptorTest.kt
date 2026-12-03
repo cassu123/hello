@@ -9,6 +9,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
@@ -79,6 +80,19 @@ class ServerAuthInterceptorTest {
         } finally {
             other.shutdown()
         }
+    }
+
+    @Test
+    fun `position request cannot follow an account switch on the same server`() {
+        active = profile("server", baseUrl = serverBase(), userId = "second-account")
+        server.enqueue(MockResponse())
+        val request = Request.Builder()
+            .url("${placeholder}api/v2/books/b1/positions")
+            .tag(PositionSyncScope::class.java, PositionSyncScope("server", "first-account"))
+            .build()
+
+        assertThrows(NoActiveServerException::class.java) { execute(request) }
+        assertEquals(0, server.requestCount)
     }
 
     @Test

@@ -7,6 +7,11 @@
     <string name="time_left_minutes">%1$dm left</string>
     <string name="time_left_under_minute">&lt;1m left</string>
     <string name="time_left_in_chapter">%1$s in chapter</string>
+    <string name="time_left_in_book">%1$s in book</string>
+    <string name="percent_of_chapter">%1$s of chapter</string>
+    <string name="percent_of_book">%1$s of book</string>
+    <string name="progress_hidden">Progress hidden</string>
+    <string name="progress_change">Change what is shown</string>
     <string name="chapter_number">Chapter %1$d</string>
     <string name="page_of">Page %1$d of %2$d</string>
     <string name="loading">Loading…</string>
@@ -99,7 +104,7 @@
     <!-- Home, library and book page -->
     <string name="home_greeting">Hello, Sweetie!</string>
     <string name="import_added">Added “%1$s” to your library</string>
-    <string name="import_unsupported">%1$s isn\'t a supported book. Choose an .epub, .m4b, .m4a, .mp3 or .aac file.</string>
+    <string name="import_unsupported">%1$s isn\'t a supported book. Choose an .epub, .cbz, .pdf, .zip, .m4b, .m4a, .mp3 or .aac file.</string>
     <string name="import_failed">Couldn\'t import that file. It may be damaged or unreadable.</string>
     <string name="refresh_failed">Couldn\'t refresh library: %1$s</string>
     <string name="retry">Retry</string>
@@ -200,6 +205,11 @@
     <string name="download_failed_retry">Download failed. Retry %1$s</string>
     <string name="queued">Queued</string>
     <string name="downloading_book">Downloading %1$s, %2$s. Tap to cancel</string>
+    <string name="download_notification_channel_name">Book downloads</string>
+    <string name="download_notification_channel_desc">Shows progress while books download in the background</string>
+    <string name="download_notification_title">Downloading %1$s</string>
+    <string name="download_notification_generic_title">Downloading book…</string>
+    <string name="download_notification_starting">Starting download…</string>
     <string name="available_offline">Available offline</string>
     <string name="back">Back</string>
     <string name="book_missing">This book is no longer in your library.</string>
@@ -327,6 +337,40 @@
     <string name="whats_new_v3_item_3">Books reopen much more quickly when you return to the app</string>
     <string name="whats_new_v3_item_4">Android Auto library, plus book covers in the car and notifications</string>
     <string name="whats_new_v3_item_5">Page turns during narration, backward page flips, and words being cut off</string>
+    <string name="whats_new_v4_item_1">Smoother page turns and swipes</string>
+    <string name="whats_new_v4_item_2">Books open right away, even offline, and covers fill in afterwards</string>
+    <string name="whats_new_v4_item_3">Lower battery use while narration plays</string>
+    <string name="whats_new_v4_item_4">More reliable book covers in widgets, notifications and the car</string>
+    <string name="whats_new_v5_item_1">New Now Playing widget, and every widget now resizes freely</string>
+    <string name="whats_new_v5_item_2">Widgets match your phone: wallpaper colours, light or dark, adjustable see-through glass</string>
+    <string name="whats_new_v5_item_3">Clear messages when your server or a download has a problem, with Retry and Free space buttons</string>
+    <string name="whats_new_v5_item_4">Security hardening for downloads, covers and server connections</string>
+    <string name="whats_new_v5_item_5">Widget play buttons now work, and the play/pause icon stays in sync</string>
+    <string name="whats_new_v6_item_1">Optional home network address: Hello switches to it automatically on your home Wi-Fi</string>
+    <string name="whats_new_v6_item_2">Stronger login protection: your saved login moves to Google\'s latest encryption automatically</string>
+    <string name="whats_new_v6_item_3">New Backup setting: choose whether your library is included in Google backup</string>
+    <string name="whats_new_v6_item_4">Plain http over the internet now needs your confirmation before anything is sent</string>
+    <string name="whats_new_v6_item_5">Only trusted apps (like your car and Bluetooth) can browse your library; updated audio engine</string>
+    <string name="whats_new_v7_item_1">New Now Playing widget, and every widget resizes freely, matches your wallpaper colours and has adjustable see-through glass</string>
+    <string name="whats_new_v7_item_2">Major security update: safer downloads and covers, only trusted apps (like your car and Bluetooth) can browse your library, and your login moves to Google\'s latest encryption</string>
+    <string name="whats_new_v7_item_3">Plain http over the internet now needs your confirmation before anything is sent, and Hello never downgrades an https connection</string>
+    <string name="whats_new_v7_item_4">New settings: an optional home network address, and a choice whether your library is included in Google backup</string>
+    <string name="whats_new_v7_item_5">Clear messages, with Retry or Free space, when a download, a book or playback has a problem; ratings are never lost when you\'re offline</string>
+    <string name="whats_new_v7_item_6">Widget play buttons work again, and the play/pause icon stays in sync; updated audio engine</string>
+    <string name="whats_new_v8_item_1">Refreshed Aa reading sheet with Theme, Font, Layout and More tabs, plus a tap-to-cycle progress footer</string>
+    <string name="whats_new_v8_item_2">Comic book, CBZ and native PDF viewer with 4-panel guided zoom and automatic margin cropping</string>
+    <string name="whats_new_v8_item_3">Onyx Boox Color 7 (Kaleido 3) and E-Ink optimizations: Vivid and Crisp image filters, 2-page ghost clearing, and an E-Ink Crisp preset</string>
+    <string name="whats_new_v8_item_4">EPUB 3 tables, inline footnote popovers, mixed illustrated chapters, and multi-track ZIP audiobook imports</string>
+    <string name="whats_new_v8_item_5">Hardened archive security against zip bombs, oversized image floods, and unsafe external links</string>
+    <string name="whats_new_v10_item_1">Guided Panels for comics: step through each page panel by panel, or switch back to Full Page anytime</string>
+    <string name="whats_new_v10_item_2">In Guided Panels, drag to read past a panel\'s edge; the view eases back to the panel on its own</string>
+    <string name="whats_new_v10_item_3">Downloads keep going when you leave the screen or the app</string>
+    <string name="whats_new_v10_item_4">Covers now show for books whose only cover comes with the audiobook</string>
+    <string name="whats_new_v10_item_5">Library, Home, Notebook and Settings no longer scroll under the status bar</string>
+    <string name="whats_new_v11_item_1">Sharp zoom loads crisp full-detail page tiles when zoomed into comic panels</string>
+    <string name="whats_new_v11_item_2">Guided Panels steps through tall and wide panels, groups tiny panels, and adapts zoom to your screen</string>
+    <string name="whats_new_v11_item_3">Reads ACBF and EPUB 3 publisher panel layouts directly when included in a book</string>
+    <string name="whats_new_v11_item_4">Improved panel detection, confidence fallback to full page, and reading order for staggered layouts and spreads</string>
     <string name="privacy_login_notice">Hello Reader connects directly to your Storyteller server. Your credentials and reading data are never tracked, shared, or processed by us.</string>
     <string name="action_close">Close</string>
     <string name="custom_day_theme_name">Custom Day</string>
@@ -377,7 +421,7 @@
     <string name="sheet_font">Font</string>
     <string name="sheet_size">Size</string>
     <string name="sheet_layout">Layout</string>
-    <string name="sheet_page_animation">Page Turn</string>
+    <string name="sheet_page_animation">Page turn</string>
     <string name="page_turn_curl">Flip</string>
     <string name="page_turn_slide">Slide</string>
     <string name="page_turn_cover">Cover</string>
@@ -390,7 +434,6 @@
     <string name="setting_e_ink_mode">E-Ink optimization</string>
     <string name="line_spacing">Line spacing</string>
     <string name="margins">Margins</string>
-    <string name="more_options">More options</string>
     <string name="line_spacing_tight">Tight line spacing</string>
     <string name="line_spacing_normal">Normal line spacing</string>
     <string name="line_spacing_loose">Loose line spacing</string>
@@ -423,6 +466,25 @@
     <string name="error_unreachable">The server refused the connection. Is Storyteller running?</string>
     <string name="error_timeout">The server took too long to respond.</string>
     <string name="error_tls">Secure connection failed. Check the server\'s HTTPS certificate.</string>
+    <string name="error_book_not_found">This book isn\'t in your library any more.</string>
+    <string name="error_book_unreadable">This book can\'t be opened: the file is damaged or in a format Hello can\'t read. Try downloading it again.</string>
+    <string name="error_book_password">This PDF is password-protected, and Hello can\'t open those. Remove the password, then import it again.</string>
+    <string name="error_book_too_many_files">This book holds more than 100,000 files, more than Hello can open.</string>
+    <string name="error_book_open_failed">Something went wrong opening this book. Try again.</string>
+    <string name="error_playback_start">Couldn\'t start playback. Try again.</string>
+    <string name="error_playback_source">The audio for this book is missing or can\'t be read. Try downloading it again.</string>
+    <string name="error_playback_decoder">This audio format isn\'t supported on this device.</string>
+    <string name="error_playback_generic">Playback stopped because of an audio problem.</string>
+    <string name="import_invalid">“%1$s” is damaged or isn\'t a valid book, so it wasn\'t added.</string>
+    <string name="error_insecure_http_blocked">This server uses an unencrypted (http) connection. Hello won\'t send anything to it until you confirm the warning (Settings, or when adding the server).</string>
+    <string name="action_continue_anyway">Continue without encryption</string>
+    <string name="insecure_http_title">Unencrypted connection</string>
+    <string name="insecure_http_warning">This address isn\'t on your home network and uses plain http. Your password, login and reading data can be seen or changed by anyone between you and the server. Use an https address if you can.</string>
+    <string name="insecure_http_ack">I understand this connection isn\'t encrypted and Hello isn\'t responsible for data sent over it.</string>
+    <string name="insecure_http_marker">Unencrypted</string>
+    <string name="insecure_http_settings_title">Allow unencrypted connection</string>
+    <string name="insecure_http_settings_hint">This server uses plain http over the internet. Turn off to stop Hello sending anything to it.</string>
+    <string name="error_downgrade_blocked">Your server tried to switch to an unencrypted (http) connection. Hello blocked it to protect your login.</string>
     <string name="error_not_storyteller">That address responded, but it isn\'t a Storyteller server.</string>
     <string name="error_unhealthy">The server reported status “%1$s”.</string>
     <string name="error_invalid_credentials">Incorrect username or password.</string>
@@ -430,6 +492,13 @@
     <string name="error_http">The server returned an error (HTTP %1$d).</string>
     <string name="error_network_detail">Network error: %1$s</string>
     <string name="error_network">Network error.</string>
+    <string name="error_offline">You\'re offline. Check your internet connection.</string>
+    <string name="error_vault_unreadable">Sign-in credentials could not be decrypted. Please sign in again.</string>
+    <string name="error_disk_full">Not enough storage space to complete download.</string>
+    <string name="error_download_corrupt">Downloaded book is corrupted. Please retry.</string>
+    <string name="error_download_interrupted">Download was interrupted. Please retry.</string>
+    <string name="error_download_unsafe">Download blocked: book has invalid or unsafe identifier.</string>
+    <string name="free_space">Free space</string>
     <string name="url_empty">Enter your server address</string>
     <string name="url_spaces">Server address cannot contain spaces</string>
     <string name="url_scheme">Only http:// and https:// addresses are supported</string>
@@ -512,6 +581,26 @@
 
     <!-- Home-Screen Continue Reading Widget -->
     <string name="widget_continue_reading_name">Continue Reading</string>
+    <string name="home_address_group">Home network</string>
+    <string name="home_address_title">Home network address (optional)</string>
+    <string name="home_address_hint">Not set. Hello uses your main address everywhere.</string>
+    <string name="home_address_explain">Used instead of your main address only on unmetered Wi-Fi, when this address answers like your server did at setup. The best setup is one https address everywhere plus a local DNS entry at home.</string>
+    <string name="home_address_http_risk">I understand that on plain http, anyone on my home network could pretend to be my server and capture my login. Hello can\'t prove the server\'s identity.</string>
+    <string name="home_address_remove">Remove</string>
+    <string name="home_address_err_invalid">That isn\'t a valid address.</string>
+    <string name="home_address_err_not_home">That isn\'t a home-network address (private IP, .local, .home.arpa, .internal or Tailscale).</string>
+    <string name="home_address_err_risk">Tick the box to accept the plain-http risk, or use an https address.</string>
+    <string name="home_address_err_unreachable">Couldn\'t reach a Storyteller server at that address.</string>
+    <string name="backup_group">Backup</string>
+    <string name="backup_include_library">Include library in Google backup</string>
+    <string name="backup_include_library_hint">Off by default. Your reading progress already syncs to your server; turn this on to also back up your local library list and offline data to your Google account. Logins are never backed up.</string>
+    <string name="crash_share_title">Share crash report</string>
+    <string name="crash_share_hint">Hello crashed recently. Send the report so it can be fixed (it stays on your phone unless you share it).</string>
+    <string name="crash_share_subject">Hello Reader crash report</string>
+    <string name="crash_clear_title">Delete crash report</string>
+    <string name="widget_now_playing_name">Now Playing</string>
+    <string name="widget_now_playing_desc">Control audiobook playback from your home screen.</string>
+    <string name="widget_now_playing_empty">Nothing playing. Tap to open Hello.</string>
     <string name="widget_continue_reading_desc">Quickly resume reading or playing your current book from your home screen.</string>
     <string name="widget_empty_title">No book in progress</string>
     <string name="widget_empty_subtitle">Open a book to continue reading here</string>
@@ -523,18 +612,76 @@
     <string name="widget_downloaded_empty_title">No downloaded books</string>
     <string name="widget_downloaded_empty_subtitle">Download books in the app to access them quickly here</string>
     <string name="widget_downloaded_open_app">Open Hello Reader</string>
+    <string name="widget_browse_library">Browse</string>
+
+    <!-- Home-Screen Widget Configuration -->
+    <string name="widget_config_title">Widget Settings</string>
+    <string name="widget_config_preview">Preview</string>
+    <string name="widget_config_theme">Theme</string>
+    <string name="widget_config_theme_system">System (Dynamic)</string>
+    <string name="widget_config_theme_dark">Dark</string>
+    <string name="widget_config_theme_light">Light</string>
+    <string name="widget_config_opacity">Background Opacity: %d%%</string>
 
     <!-- Reader Brightness Slider -->
+    <string name="sheet_tab_more">More</string>
+    <string name="sheet_day_theme">Day theme</string>
+    <string name="sheet_night_theme">Night theme</string>
+    <string name="sheet_all_themes">All themes</string>
+    <string name="sheet_showing_now">Showing now</string>
+    <string name="sheet_create_theme">Create your own theme</string>
+    <string name="sheet_fonts_serif">Book serifs</string>
+    <string name="sheet_fonts_sans">Soft and modern</string>
+    <string name="sheet_fonts_easy">Easy to read</string>
+    <string name="sheet_fonts_yours">Your own</string>
+    <string name="sheet_fine_tune">Fine-tune</string>
+    <string name="sheet_while_reading">While reading</string>
     <string name="sheet_brightness">Brightness</string>
     <string name="brightness_follow_system">Follow system</string>
 
     <!-- E-ink Full Refresh / Ghost Clearing -->
+    <string name="profile_e_ink">E-Ink Crisp</string>
+    <string name="setting_e_ink_mode_desc">High-contrast borders, instant page turns, and ghost clearing for E-Ink screens</string>
     <string name="setting_full_refresh_interval">Full refresh interval</string>
     <string name="setting_full_refresh_interval_desc">Clears ghost images on E-ink displays every N pages</string>
     <string name="full_refresh_off">Off</string>
+    <string name="full_refresh_2">2 pages</string>
     <string name="full_refresh_5">5 pages</string>
     <string name="full_refresh_10">10 pages</string>
     <string name="full_refresh_20">20 pages</string>
+    <string name="setting_e_ink_image_contrast">E-Ink image contrast</string>
+    <string name="setting_e_ink_image_contrast_desc">Tunes comics, illustrations, and PDFs for Color Kaleido 3 or monochrome E-Ink</string>
+    <string name="e_ink_filter_auto">Auto</string>
+    <string name="e_ink_filter_vivid">Vivid</string>
+    <string name="e_ink_filter_crisp">Crisp</string>
+    <string name="e_ink_filter_original">Original</string>
+    <string name="footnote_close">Close</string>
+    <string name="footnote_title">Footnote</string>
+    <string name="footnote_title_numbered">Footnote %1$s</string>
+    <string name="footnote_chip">Note</string>
+    <string name="footnote_chip_numbered">Note %1$s</string>
+    <string name="image_zoom_reset">%1$s · Reset</string>
+    <string name="image_zoom_panel_reset">%1$s · Panel %2$d/4 · Reset</string>
+
+    <!-- Comic Guided Panel View -->
+    <string name="comic_mode_section">Comic &amp; image view</string>
+    <string name="comic_mode_page">Full Page</string>
+    <string name="comic_mode_guided">Guided Panels</string>
+    <string name="comic_mode_guided_short">Panels</string>
+    <string name="comic_mode_page_short">Page</string>
+    <string name="comic_mode_guided_desc">Zoom and step panel-by-panel on comic pages</string>
+    <string name="comic_switch_to_guided">Switch to Guided Panel view</string>
+    <string name="comic_switch_to_page">Switch to Full Page view</string>
+    <string name="comic_previous_panel">Previous panel</string>
+    <string name="comic_next_panel">Next panel</string>
+    <string name="comic_panel_progress">%1$d/%2$d · %3$d/%4$d</string>
+    <!-- Page, then a group of tiny panels shown together, e.g. "2/9 · 3–4/6". -->
+    <string name="comic_panel_range_progress">%1$d/%2$d · %3$d–%4$d/%5$d</string>
+    <!-- Page, panel, then the step through a tall or wide panel, e.g. "2/9 · 2/5 (1/2)". -->
+    <string name="comic_panel_step_progress">%1$d/%2$d · %3$d/%4$d (%5$d/%6$d)</string>
+    <string name="comic_page_progress">%1$d/%2$d</string>
+    <string name="comic_full_page_peek">Full page</string>
+    <string name="comic_resume_panel">Resume panel</string>
 
     <!-- Legal Sheets (Privacy Policy & Open Source Licenses) -->
     <string name="privacy_policy_subtitle">Data Handling &amp; Privacy Notice</string>
@@ -556,7 +703,7 @@
     <string name="licenses_warranty_title">Disclaimer of Warranty &amp; Limitation of Liability</string>
     <string name="licenses_warranty_body">THE SOFTWARE IS PROVIDED \'AS IS\', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</string>
     <string name="licenses_fonts_title">Bundled Font Licenses</string>
-    <string name="licenses_fonts_body">• Literata: SIL Open Font License, Version 1.1 (Copyright © 2014–2019 TypeTogether)\n• Atkinson Hyperlegible: Braille Institute Font License (Copyright © 2019–2020 Braille Institute of America)\n• Inter: SIL Open Font License, Version 1.1 (Copyright © 2016–2020 The Inter Project Authors)\n• OpenDyslexic: SIL Open Font License, Version 1.1 (Copyright © 2021 Abbie Gonzalez)\n• Baloo 2 (wordmark): SIL Open Font License, Version 1.1 (Copyright © 2019 Ek Type)</string>
+    <string name="licenses_fonts_body">• Literata: SIL Open Font License, Version 1.1 (Copyright © 2014–2019 TypeTogether)\n• Atkinson Hyperlegible: Braille Institute Font License (Copyright © 2019–2020 Braille Institute of America)\n• Inter: SIL Open Font License, Version 1.1 (Copyright © 2016–2020 The Inter Project Authors)\n• OpenDyslexic: SIL Open Font License, Version 1.1 (Copyright © 2021 Abbie Gonzalez)\n• Google Sans Flex: SIL Open Font License, Version 1.1 (Copyright © 2015 The Google Sans Flex Project Authors)\n• Lora: SIL Open Font License, Version 1.1 (Copyright © 2011 The Lora Project Authors)\n• Source Serif 4: SIL Open Font License, Version 1.1 (Copyright © 2014 The Source Serif 4 Project Authors)\n• EB Garamond: SIL Open Font License, Version 1.1 (Copyright © 2017 The EB Garamond Project Authors)\n• Crimson Pro: SIL Open Font License, Version 1.1 (Copyright © 2018 The Crimson Pro Project Authors)\n• Newsreader: SIL Open Font License, Version 1.1 (Copyright © 2020 The Newsreader Project Authors)\n• Bitter: SIL Open Font License, Version 1.1 (Copyright © 2011 The Bitter Project Authors)\n• Figtree: SIL Open Font License, Version 1.1 (Copyright © 2022 The Figtree Project Authors)\n• Nunito: SIL Open Font License, Version 1.1 (Copyright © 2014 The Nunito Project Authors)\n• Lexend: SIL Open Font License, Version 1.1 (Copyright © 2018 The Lexend Project Authors)\n• Quicksand: SIL Open Font License, Version 1.1 (Copyright © 2011 The Quicksand Project Authors)\n• Baloo 2 (wordmark): SIL Open Font License, Version 1.1 (Copyright © 2019 Ek Type)</string>
     <string name="licenses_software_title">Third-Party Software Components</string>
     <string name="licenses_software_body">Hello Reader includes and builds upon the following software libraries:\n\n• AndroidX &amp; Jetpack Compose (Apache License 2.0)\n• AndroidX Media3 / ExoPlayer (Apache License 2.0)\n• AndroidX Room SQLite Persistence (Apache License 2.0)\n• Kotlin &amp; Kotlinx Coroutines / Serialization (Apache License 2.0)\n• Readium 2 / Reader Toolkit (BSD 3-Clause License)\n• Square OkHttp &amp; Retrofit (Apache License 2.0)\n• Coil Image Loading Library (Apache License 2.0)\n• Google ML Kit Barcode Scanning (Google APIs Terms of Service)</string>
     <string name="licenses_apache_title">Apache License, Version 2.0 Notice</string>

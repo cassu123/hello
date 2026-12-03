@@ -8,11 +8,21 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import org.hello.reader.core.model.AnnotationType
 import org.hello.reader.core.model.BookAnnotation
+import org.hello.reader.core.model.EInkImageFilterMode
 import org.hello.reader.core.model.HighlightColor
 import org.hello.reader.core.model.ReaderSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runTest
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class ReaderUiLogicTest {
 
     private val window = IntSize(1080, 2000)
@@ -109,19 +119,23 @@ class ReaderUiLogicTest {
             book = book, chapterIndex = 2, chapterTitle = null, readingCfi = null,
             activeSentenceId = null, progressPercent = 42f,
         )
-        val labels = object : org.hello.reader.ui.components.Labels {
-            override fun timeLeft(ms: Long) = "${ms}ms left"
-            override fun timeLeftInChapter(ms: Long) = "${ms}ms in chapter"
-            override fun chapter(index: Int, title: String?) = title ?: "Chapter ${index + 1}"
-            override fun page(page: Int, pageCount: Int) = "Page ${page + 1} of $pageCount"
-        }
-        val paged = readerStatus(mode, org.hello.reader.core.model.ReadingLayoutMode.PAGED, page = 11, pageCount = 40, labels = labels)
+        fun status(layout: org.hello.reader.core.model.ReadingLayoutMode) = readerStatus(
+            mode = mode,
+            progress = readerProgress(
+                mode, layout, page = 11, pageCount = 40,
+                chapters = org.hello.reader.core.engine.smil.BookChapters.EMPTY,
+                index = null, visibleElementId = null, isFollowingNarration = true, wordsPerMinute = 250f,
+            ),
+            choice = org.hello.reader.core.model.ReaderProgressDisplay.PAGE,
+            labels = FakeProgressLabels,
+        )
+        val paged = status(org.hello.reader.core.model.ReadingLayoutMode.PAGED)
         assertEquals("Chapter 3", paged.chapter)
-        assertEquals("42%", paged.percentLabel)
-        assertEquals("Page 12 of 40", paged.detail)
+        assertEquals("Page 12 of 40", paged.label)
         assertEquals(0.42f, paged.progress, 0.001f)
-        val scroll = readerStatus(mode, org.hello.reader.core.model.ReadingLayoutMode.CONTINUOUS_SCROLL, page = 11, pageCount = 40, labels = labels)
-        assertEquals("", scroll.detail)
+        // Scrolling has no pages, so the next choice that applies is shown.
+        val scroll = status(org.hello.reader.core.model.ReadingLayoutMode.CONTINUOUS_SCROLL)
+        assertEquals("42% of book", scroll.label)
     }
 
     @Test
@@ -288,5 +302,236 @@ class ReaderUiLogicTest {
                 isTouchExplorationEnabled = true,
             ),
         )
+    }
+
+    @Test
+    fun `auto hide countdown hides chrome after 5 seconds`() = runTest {
+        var hidden = false
+        val interactions = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val job = launch {
+            autoHideChromeCountdown(
+                shouldAutoHide = true,
+                interactions = interactions,
+                delayMs = AUTO_HIDE_CHROME_DELAY_MS,
+                onHide = { hidden = true },
+            )
+        }
+        advanceTimeBy(4_999L)
+        assertFalse(hidden)
+        advanceTimeBy(2L)
+        assertTrue(hidden)
+        job.cancel()
+    }
+
+    @Test
+    fun `auto hide countdown resets when press or release interaction occurs`() = runTest {
+        var hideCount = 0
+        val interactions = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val job = launch {
+            autoHideChromeCountdown(
+                shouldAutoHide = true,
+                interactions = interactions,
+                delayMs = AUTO_HIDE_CHROME_DELAY_MS,
+                onHide = { hideCount++ },
+            )
+        }
+        advanceTimeBy(4_000L)
+        assertEquals(0, hideCount)
+        interactions.tryEmit(Unit)
+        advanceTimeBy(4_000L) // 8s total, but only 4s since interaction
+        assertEquals(0, hideCount)
+        advanceTimeBy(1_001L) // 5s since interaction
+        assertEquals(1, hideCount)
+        job.cancel()
+    }
+
+    @Test
+    fun `auto hide countdown does nothing when shouldAutoHide is false`() = runTest {
+        var hidden = false
+        val interactions = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val job = launch {
+            autoHideChromeCountdown(
+                shouldAutoHide = false,
+                interactions = interactions,
+                delayMs = AUTO_HIDE_CHROME_DELAY_MS,
+                onHide = { hidden = true },
+            )
+        }
+        advanceTimeBy(10_000L)
+        assertFalse(hidden)
+        job.cancel()
+    }
+
+    @Test
+    fun `auto hide countdown cancels when coroutine scope is cancelled`() = runTest {
+        var hidden = false
+        val interactions = MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+        val job = launch {
+            autoHideChromeCountdown(
+                shouldAutoHide = true,
+                interactions = interactions,
+                delayMs = AUTO_HIDE_CHROME_DELAY_MS,
+                onHide = { hidden = true },
+            )
+        }
+        advanceTimeBy(3_000L)
+        job.cancel()
+        advanceTimeBy(5_000L)
+        assertFalse(hidden)
+    }
+
+    @Test
+    fun `ComicZoomState supports double-tap zoom, clamped pan, and LTR and RTL panel stepping`() {
+        val zoom = ComicZoomState()
+        zoom.updateViewport(1000f, 1500f)
+        assertFalse(zoom.isZoomed)
+        // Unzoomed step does not consume turn
+        assertFalse(zoom.stepPanel(1, isRtl = false))
+
+        // Double tap top-left quadrant zooms to 2.0x
+        zoom.onDoubleTap(tapX = 200f, tapY = 300f, width = 1000f, height = 1500f)
+        assertTrue(zoom.isZoomed)
+        assertEquals(2.0f, zoom.scale, 0.001f)
+        assertEquals(ComicQuadrant.TOP_LEFT, zoom.activeQuadrant)
+        assertEquals(1, zoom.currentPanelNumber(isRtl = false))
+
+        // LTR stepping moves TOP_LEFT -> TOP_RIGHT -> BOTTOM_LEFT -> BOTTOM_RIGHT -> reset(false)
+        assertTrue(zoom.stepPanel(1, isRtl = false))
+        assertEquals(ComicQuadrant.TOP_RIGHT, zoom.activeQuadrant)
+        assertTrue(zoom.stepPanel(1, isRtl = false))
+        assertEquals(ComicQuadrant.BOTTOM_LEFT, zoom.activeQuadrant)
+        assertTrue(zoom.stepPanel(1, isRtl = false))
+        assertEquals(ComicQuadrant.BOTTOM_RIGHT, zoom.activeQuadrant)
+        assertFalse(zoom.stepPanel(1, isRtl = false))
+        assertFalse(zoom.isZoomed)
+        assertEquals(1.0f, zoom.scale, 0.001f)
+
+        // RTL manga stepping starts TOP_RIGHT -> TOP_LEFT -> BOTTOM_RIGHT -> BOTTOM_LEFT -> reset(false)
+        zoom.zoomToQuadrant(ComicQuadrant.TOP_RIGHT)
+        assertEquals(1, zoom.currentPanelNumber(isRtl = true))
+        assertTrue(zoom.stepPanel(1, isRtl = true))
+        assertEquals(ComicQuadrant.TOP_LEFT, zoom.activeQuadrant)
+        assertTrue(zoom.stepPanel(-1, isRtl = true))
+        assertEquals(ComicQuadrant.TOP_RIGHT, zoom.activeQuadrant)
+        assertFalse(zoom.stepPanel(-1, isRtl = true))
+        assertFalse(zoom.isZoomed)
+
+        // Double tap while zoomed resets to 1.0x
+        zoom.onDoubleTap(tapX = 500f, tapY = 500f, width = 1000f, height = 1500f)
+        assertTrue(zoom.isZoomed)
+        zoom.onDoubleTap(tapX = 500f, tapY = 500f, width = 1000f, height = 1500f)
+        assertFalse(zoom.isZoomed)
+    }
+
+    @Test
+    fun `eInkComicColorMatrix tunes contrast and saturation for color E-Ink vs monochrome E-Ink vs LCD`() {
+        org.junit.Assert.assertNull(eInkComicColorMatrix(isEInk = false, isColorEInk = false))
+        org.junit.Assert.assertNull(eInkComicColorMatrix(isEInk = false, isColorEInk = true))
+
+        val colorEInk = eInkComicColorMatrix(isEInk = true, isColorEInk = true)
+        val monoEInk = eInkComicColorMatrix(isEInk = true, isColorEInk = false)
+        org.junit.Assert.assertNotNull(colorEInk)
+        org.junit.Assert.assertNotNull(monoEInk)
+        org.junit.Assert.assertNotEquals(
+            colorEInk!!.values.toList(),
+            monoEInk!!.values.toList(),
+        )
+        // Color E-Ink matrix preserves pure white without muddying speech bubbles (R=G=B=255 stays >= 255)
+        val m = colorEInk.values
+        val whiteR = m[0] * 255f + m[1] * 255f + m[2] * 255f + m[4]
+        assertTrue("Pure white must remain >= 255 on color E-Ink, got $whiteR", whiteR >= 254.9f)
+
+        // Explicit ORIGINAL bypasses all image color filters
+        org.junit.Assert.assertNull(
+            eInkComicColorMatrix(isEInk = true, isColorEInk = true, filterMode = EInkImageFilterMode.ORIGINAL),
+        )
+
+        // VIVID_COLOR forces the Kaleido 3 color matrix even when isColorEInk is false
+        val forcedVivid = eInkComicColorMatrix(
+            isEInk = true,
+            isColorEInk = false,
+            filterMode = EInkImageFilterMode.VIVID_COLOR,
+        )
+        assertEquals(colorEInk.values.toList(), forcedVivid!!.values.toList())
+
+        // CRISP_INK forces a high-contrast B&W matrix (distinct from both AUTO color and monochrome 1.15x)
+        val forcedCrisp = eInkComicColorMatrix(
+            isEInk = true,
+            isColorEInk = true,
+            filterMode = EInkImageFilterMode.CRISP_INK,
+        )
+        org.junit.Assert.assertNotNull(forcedCrisp)
+        org.junit.Assert.assertNotEquals(colorEInk.values.toList(), forcedCrisp!!.values.toList())
+        org.junit.Assert.assertNotEquals(monoEInk.values.toList(), forcedCrisp.values.toList())
+    }
+
+    @Test
+    fun `H4 inlineImageHeightPx scales book pixels by screen density without upscaling beyond container`() {
+        val ornament = ReaderSentenceItem("orn", "one", "", 0, 0, imagePath = "/tmp/orn.png", imageWidth = 40, imageHeight = 40)
+        assertEquals(40f, inlineImageHeightPx(ornament, widthPx = 640f, maxPx = 400f, unknownSizePx = 260f, density = 1f), 0.01f)
+        assertEquals(120f, inlineImageHeightPx(ornament, widthPx = 1080f, maxPx = 900f, unknownSizePx = 780f, density = 3f), 0.01f)
+
+        val banner = ReaderSentenceItem("ban", "one", "", 0, 0, imagePath = "/tmp/ban.png", imageWidth = 80, imageHeight = 20)
+        assertEquals(20f, inlineImageHeightPx(banner, widthPx = 640f, maxPx = 400f, unknownSizePx = 260f, density = 1f), 0.01f)
+        assertEquals(60f, inlineImageHeightPx(banner, widthPx = 1080f, maxPx = 900f, unknownSizePx = 780f, density = 3f), 0.01f)
+
+        val figure = ReaderSentenceItem("fig", "one", "", 0, 0, imagePath = "/tmp/fig.png", imageWidth = 300, imageHeight = 200)
+        assertEquals(600f, inlineImageHeightPx(figure, widthPx = 1080f, maxPx = 900f, unknownSizePx = 780f, density = 3f), 0.01f)
+
+        val large = ReaderSentenceItem("lg", "one", "", 0, 0, imagePath = "/tmp/lg.png", imageWidth = 1200, imageHeight = 600)
+        assertEquals(300f, inlineImageHeightPx(large, widthPx = 600f, maxPx = 400f, unknownSizePx = 260f, density = 3f), 0.01f)
+
+        val unknown = ReaderSentenceItem("unk", "one", "", 0, 0, imagePath = "/tmp/unk.png", imageWidth = null, imageHeight = null)
+        assertEquals(260f, inlineImageHeightPx(unknown, widthPx = 600f, maxPx = 400f, unknownSizePx = 260f, density = 1f), 0.01f)
+    }
+
+    @Test
+    fun `H4 SVG with percent or omitted width and viewBox fills column at aspect ratio while absolute stays dp`() {
+        val percentSvg = org.hello.reader.core.engine.smil.EpubImageDimensionParser.parseSvgAttributes(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="100%" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>""",
+        )!!
+        val percentItem = ReaderSentenceItem("svg1", "one", "", 0, 0, imagePath = "/a.svg", imageWidth = percentSvg.width, imageHeight = percentSvg.height)
+        assertEquals(450f, inlineImageHeightPx(percentItem, widthPx = 900f, maxPx = null, unknownSizePx = 260f, density = 3f), 1f)
+
+        val viewBoxOnlySvg = org.hello.reader.core.engine.smil.EpubImageDimensionParser.parseSvgAttributes(
+            """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50"><rect width="100" height="50"/></svg>""",
+        )!!
+        val viewBoxOnlyItem = ReaderSentenceItem("svg2", "one", "", 0, 0, imagePath = "/b.svg", imageWidth = viewBoxOnlySvg.width, imageHeight = viewBoxOnlySvg.height)
+        assertEquals(450f, inlineImageHeightPx(viewBoxOnlyItem, widthPx = 900f, maxPx = null, unknownSizePx = 260f, density = 3f), 1f)
+
+        val absoluteSvg = org.hello.reader.core.engine.smil.EpubImageDimensionParser.parseSvgAttributes(
+            """<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 100 100"><circle r="50"/></svg>""",
+        )!!
+        val absoluteItem = ReaderSentenceItem("svg3", "one", "", 0, 0, imagePath = "/c.svg", imageWidth = absoluteSvg.width, imageHeight = absoluteSvg.height)
+        assertEquals(120f, inlineImageHeightPx(absoluteItem, widthPx = 900f, maxPx = null, unknownSizePx = 260f, density = 3f), 0.01f)
+    }
+
+    @Test
+    fun `H1 resolvePageTurnDelta and dualSpreadPageIndices flip tap swipe and spread order for RTL manga`() {
+        // LTR: left edge (-1) goes back (-1), right edge (+1) goes forward (+1)
+        assertEquals(-1, resolvePageTurnDelta(-1, isRtl = false))
+        assertEquals(1, resolvePageTurnDelta(1, isRtl = false))
+        assertEquals(0, resolvePageTurnDelta(0, isRtl = false))
+        assertEquals(0 to 1, dualSpreadPageIndices(0, isRtl = false))
+        assertEquals(2 to 3, dualSpreadPageIndices(1, isRtl = false))
+
+        // RTL manga: right edge (+1) goes back (-1), left edge (-1) goes forward (+1)
+        assertEquals(1, resolvePageTurnDelta(-1, isRtl = true))
+        assertEquals(-1, resolvePageTurnDelta(1, isRtl = true))
+        assertEquals(0, resolvePageTurnDelta(0, isRtl = true))
+        assertEquals(1 to 0, dualSpreadPageIndices(0, isRtl = true))
+        assertEquals(3 to 2, dualSpreadPageIndices(1, isRtl = true))
     }
 }

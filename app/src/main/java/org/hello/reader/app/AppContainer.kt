@@ -66,6 +66,16 @@ class AppContainer(context: Context) {
 
     val storytellerApi: StorytellerApi by lazy { NetworkModule.storytellerApi(okHttpClient) }
 
+    /** SU9: probes a home address (status check only, never the token) within the time limit. */
+    val localRouteMonitor: org.hello.reader.core.network.LocalRouteMonitor by lazy {
+        org.hello.reader.core.network.LocalRouteMonitor(appContext, applicationScope, vault) { url ->
+            kotlinx.coroutines.withTimeoutOrNull(org.hello.reader.core.network.LocalRoute.PROBE_TIMEOUT_MS) {
+                (serverConnectionRepository.checkHealth(url) as? org.hello.reader.core.data.ConnectionResult.Success)
+                    ?.value?.let(org.hello.reader.core.network.LocalRoute::fingerprint)
+            }
+        }
+    }
+
     val serverConnectionRepository: ServerConnectionRepository by lazy {
         ServerConnectionRepository(storytellerApi, vault)
     }

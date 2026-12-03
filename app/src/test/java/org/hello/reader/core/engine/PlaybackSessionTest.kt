@@ -144,6 +144,29 @@ class PlaybackSessionTest {
     }
 
     @Test
+    fun `B2 notification previous and next step over a chapter with no narration`() = sessionTest { session, audio, _ ->
+        val withPicture = BookChapters.build(
+            listOf(
+                ChapterParagraph("p1", "1.xhtml", "One", 0, 60_000),
+                ChapterParagraph("plate", "plate.xhtml", "Plate", 0, 0),
+                ChapterParagraph("p2", "2.xhtml", "Two", 60_000, 120_000),
+            ),
+            timed = true,
+        )
+        val reader = Reader()
+        session.attach("b1", reader)
+        session.markLoaded(reader, "b1")
+        audio.play()
+        audio.position = 10_000
+        session.detach(reader, handoff.copy(chapters = withPicture))
+
+        session.skipToNextChapter()
+        assertEquals(60_000L, audio.position)
+        session.skipToPreviousChapter()
+        assertEquals(0L, audio.position)
+    }
+
+    @Test
     fun `pausing from the notification shows up in the mini player`() = sessionTest { session, audio, _ ->
         session.playThenClose(audio)
         audio.playing = false

@@ -140,7 +140,7 @@ interface BookDao {
     @Query("UPDATE books SET reading_status = 'to_read', reading_status_label = 'To read' WHERE LOWER(reading_status) = 'none' OR LOWER(reading_status) = 'no status' OR reading_status = ''")
     suspend fun healInvalidReadingStatuses(): Int
 
-    @Query("UPDATE books SET publication_date = :publicationDate, language = :language, publisher = :publisher, isbn = :isbn, rating = :rating, external_ratings = :externalRatings WHERE id = :bookId AND ((server_id = :serverId AND user_id = :userId) OR server_id = 'local')")
+    @Query("UPDATE books SET publication_date = :publicationDate, language = :language, publisher = :publisher, isbn = :isbn, rating = CASE WHEN rating_dirty = 1 THEN rating ELSE :rating END, external_ratings = :externalRatings WHERE id = :bookId AND ((server_id = :serverId AND user_id = :userId) OR server_id = 'local')")
     suspend fun updateBookMetadata(
         bookId: String,
         serverId: String,
@@ -153,11 +153,18 @@ interface BookDao {
         externalRatings: String?,
     )
 
-    @Query("UPDATE books SET rating = :rating WHERE id = :bookId AND ((server_id = :serverId AND user_id = :userId) OR server_id = 'local')")
+    @Query("UPDATE books SET rating = :rating, rating_dirty = :dirty WHERE id = :bookId AND ((server_id = :serverId AND user_id = :userId) OR server_id = 'local')")
     suspend fun updateBookRating(
         bookId: String,
         serverId: String,
         userId: String,
         rating: Float?,
+        dirty: Boolean = false,
     )
+
+    @Query("UPDATE books SET rating_dirty = 0 WHERE id = :bookId AND server_id = :serverId AND user_id = :userId")
+    suspend fun markRatingSynced(bookId: String, serverId: String, userId: String)
+
+    @Query("SELECT * FROM books WHERE rating_dirty = 1 AND server_id = :serverId AND user_id = :userId")
+    suspend fun getDirtyRatings(serverId: String, userId: String): List<BookEntity>
 }

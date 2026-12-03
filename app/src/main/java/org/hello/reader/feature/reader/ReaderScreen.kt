@@ -1,5 +1,7 @@
 package org.hello.reader.feature.reader
 
+import org.hello.reader.core.error.ErrorRecovery
+import org.hello.reader.core.error.text
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -51,7 +54,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,8 +67,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.onStart
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -89,6 +97,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.viewmodel.compose.viewModel
 import org.hello.reader.core.engine.reader.ReaderMode
 import org.hello.reader.core.engine.reader.SyncedPlaybackState
@@ -97,10 +107,14 @@ import org.hello.reader.core.model.AnnotationType
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookAnnotation
 import org.hello.reader.core.model.BookMediaType
+import org.hello.reader.core.model.ComicReadingMode
 import org.hello.reader.core.model.DownloadStatus
+import org.hello.reader.core.model.EInkImageFilterMode
 import org.hello.reader.core.model.HighlightColor
+import org.hello.reader.core.model.ReaderProgressDisplay
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReadingLayoutMode
+import org.hello.reader.core.model.SyncConflict
 import org.hello.reader.core.model.isLocal
 import org.hello.reader.core.util.DeviceProfile
 import org.hello.reader.core.util.HardwareKeyDispatcher
@@ -110,6 +124,7 @@ import org.hello.reader.feature.library.DownloadFormatSheet
 import org.hello.reader.feature.library.LibraryFormatters
 import org.hello.reader.feature.library.SyncConflictDialog
 import org.hello.reader.feature.settings.ReaderSettingsSheet
+import org.hello.reader.ui.components.SystemBarBackground
 import org.hello.reader.ui.theme.Spacing
 import org.hello.reader.ui.theme.buildColorScheme
 import org.hello.reader.ui.theme.parseColorOrNull
@@ -134,11 +149,12 @@ import org.hello.reader.ui.components.rememberLabels
 @Composable
 fun ReaderScreen(
     bookId: String,
-    initialAudioOnlyView: Boolean = false,
+    initialAudioOnlyView: Boolean? = null,
     onBack: () -> Unit,
+    onEntryModeHandled: () -> Unit = {},
     viewModel: ReaderViewModel = viewModel(
         key = "reader-$bookId",
-        factory = ReaderViewModel.factory(bookId),
+        factory = ReaderViewModel.factory(bookId, initialAudioOnlyView),
     ),
 ) {
     val settings by viewModel.settings.collectAsState()
@@ -153,6 +169,7 @@ fun ReaderScreen(
             viewModel = viewModel,
             settings = resolvedSettings,
             initialAudioOnlyView = initialAudioOnlyView,
+            onEntryModeHandled = onEntryModeHandled,
             onBack = onBack,
         )
     }
@@ -182,6 +199,7 @@ internal fun shouldAutoHideChrome(
     showDownloadFormatSheet: Boolean = false,
     hasActiveConflict: Boolean = false,
     hasDictionary: Boolean = false,
+    hasFootnote: Boolean = false,
     hasTextSelection: Boolean = false,
     isMenuOrDragActive: Boolean = false,
     isTouchExplorationEnabled: Boolean = false,
@@ -196,10 +214,33 @@ internal fun shouldAutoHideChrome(
     if (showDownloadFormatSheet) return false
     if (hasActiveConflict) return false
     if (hasDictionary) return false
+    if (hasFootnote) return false
     if (hasTextSelection) return false
     if (isMenuOrDragActive) return false
     if (isTouchExplorationEnabled) return false
     return true
+}
+
+/**
+ * Drives the auto-hide chrome countdown.
+ *
+ * When [shouldAutoHide] is true, starts a countdown of [delayMs] milliseconds.
+ * Any interaction emitted on [interactions] restarts the countdown. When the delay completes,
+ * [onHide] is invoked.
+ */
+internal suspend fun autoHideChromeCountdown(
+    shouldAutoHide: Boolean,
+    interactions: Flow<Unit>,
+    delayMs: Long = AUTO_HIDE_CHROME_DELAY_MS,
+    onHide: () -> Unit,
+) {
+    if (!shouldAutoHide) return
+    interactions
+        .onStart { emit(Unit) }
+        .collectLatest {
+            delay(delayMs)
+            onHide()
+        }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -207,7 +248,8 @@ internal fun shouldAutoHideChrome(
 private fun ReaderContent(
     viewModel: ReaderViewModel,
     settings: ReaderSettings,
-    initialAudioOnlyView: Boolean = false,
+    initialAudioOnlyView: Boolean? = null,
+    onEntryModeHandled: () -> Unit,
     onBack: () -> Unit,
 ) {
     val mode by viewModel.readerMode.collectAsState()
@@ -218,6 +260,7 @@ private fun ReaderContent(
     val annotations by viewModel.annotations.collectAsState()
     val selection by viewModel.selection.collectAsState()
     val dictionary by viewModel.dictionary.collectAsState()
+    val activeFootnote by viewModel.activeFootnote.collectAsState()
     val sessionError by viewModel.sessionError.collectAsState()
     val chapters by viewModel.chapters.collectAsState()
     val readingAnchor by viewModel.readingAnchor.collectAsState()
@@ -225,23 +268,31 @@ private fun ReaderContent(
     val resumedElementId by viewModel.resumedElementId.collectAsState()
     val resumedAudioNotice by viewModel.resumedAudioNotice.collectAsState()
     val isFollowingNarration by viewModel.isFollowingNarration.collectAsState()
+    val pageProgressionDirection by viewModel.pageProgressionDirection.collectAsState()
+    val isFixedLayoutOrComic by viewModel.isFixedLayoutOrComic.collectAsState()
 
     var chromeVisible by rememberSaveable { mutableStateOf(true) }
     var showSettingsSheet by rememberSaveable { mutableStateOf(false) }
     var showNotebook by rememberSaveable { mutableStateOf(false) }
     var showSearchSheet by rememberSaveable { mutableStateOf(false) }
-    var dismissedConflict by remember { mutableStateOf(false) }
+    var dismissedConflict by remember { mutableStateOf<SyncConflict?>(null) }
     var selectionAnchor by remember { mutableStateOf<Rect?>(null) }
     var visibleElementId by remember { mutableStateOf<String?>(null) }
     var page by remember { mutableIntStateOf(0) }
     var pageCount by remember { mutableIntStateOf(0) }
     var pagesSinceRefresh by rememberSaveable { mutableIntStateOf(0) }
+    var currentPageHasImage by remember { mutableStateOf(false) }
     var flashPhase by remember { mutableStateOf<FullRefreshPhase?>(null) }
     var isActiveElementVisible by remember { mutableStateOf(true) }
     var spreadGutter by remember { mutableStateOf<Dp?>(null) }
 
     val context = LocalContext.current
-    var interactionCount by remember { mutableLongStateOf(0L) }
+    val interactions = remember {
+        MutableSharedFlow<Unit>(
+            extraBufferCapacity = 1,
+            onBufferOverflow = BufferOverflow.DROP_OLDEST,
+        )
+    }
     var isChromeControlActive by remember { mutableStateOf(false) }
 
     var isTouchExplorationEnabled by remember {
@@ -264,16 +315,20 @@ private fun ReaderContent(
     val scope = rememberCoroutineScope()
     val copiedMessage = stringResource(R.string.copied)
     val labels = rememberLabels()
+    val rootView = LocalView.current
 
     val triggerFullRefresh: () -> Unit = {
         scope.launch {
             flashPhase = FullRefreshPhase.BLACK
+            rootView.postInvalidate()
             withFrameNanos { }
             delay(FULL_REFRESH_PHASE_MS)
             flashPhase = FullRefreshPhase.WHITE
+            rootView.postInvalidate()
             withFrameNanos { }
             delay(FULL_REFRESH_PHASE_MS)
             flashPhase = null
+            rootView.postInvalidate()
         }
     }
 
@@ -282,6 +337,7 @@ private fun ReaderContent(
     val fgColor = colors.onBackground
     val narrationColor = parseColorOrNull(settings.effectiveHighlightHex) ?: colors.primaryContainer
     val isDarkPage = bgColor.luminance() < 0.4f
+    SystemBarBackground(bgColor)
 
     val currentBook = when (val m = mode) {
         is ReaderMode.ReadaloudSynced -> m.book
@@ -290,7 +346,7 @@ private fun ReaderContent(
         is ReaderMode.NotDownloaded -> m.book
         else -> null
     }
-    var showAudioOnlyView by rememberSaveable { mutableStateOf(initialAudioOnlyView) }
+    val showAudioOnlyView by viewModel.shouldOpenAudioOnlyView.collectAsState()
     var showDownloadFormatSheet by rememberSaveable { mutableStateOf(false) }
     val isListeningOnly = mode is ReaderMode.ListeningOnly
     val isAudioOnly = isListeningOnly || (mode is ReaderMode.ReadaloudSynced && showAudioOnlyView)
@@ -345,21 +401,40 @@ private fun ReaderContent(
             override fun onSelectionEnd(sentence: ReaderSentenceItem, anchorInWindow: Rect) {
                 selectionAnchor = anchorInWindow
             }
+
+            override fun onFootnoteClick(sentence: ReaderSentenceItem) = viewModel.showFootnote(sentence)
         }
     }
 
     val activeConflict = conflict
-    if (activeConflict != null && !dismissedConflict) {
+    val showSyncConflict = sessionLoaded && activeConflict != null && activeConflict != dismissedConflict
+    if (showSyncConflict) {
         SyncConflictDialog(
             conflict = activeConflict,
             bookTitle = currentBook?.title,
             onKeepLocal = { viewModel.resolveConflict(useRemote = false) },
             onUseRemote = { viewModel.resolveConflict(useRemote = true) },
-            onDismiss = { dismissedConflict = true },
+            onDismiss = { dismissedConflict = activeConflict },
         )
     }
 
-    val status = readerStatus(mode, settings.layoutMode, page, pageCount, labels, chapterRemainingMs(chapters, mode))
+    val textIndex by viewModel.textIndex.collectAsState()
+    val wordsPerMinute by viewModel.readingWordsPerMinute.collectAsState()
+    val progress = readerProgress(
+        mode = mode,
+        layout = settings.layoutMode,
+        page = page,
+        pageCount = pageCount,
+        chapters = chapters,
+        index = textIndex,
+        visibleElementId = visibleElementId,
+        isFollowingNarration = isFollowingNarration,
+        wordsPerMinute = wordsPerMinute,
+    )
+    val status = readerStatus(mode, progress, settings.progressDisplay, labels)
+    val cycleProgress: () -> Unit = {
+        viewModel.updateSettings { it.copy(progressDisplay = progress.displayAfter(it.progressDisplay)) }
+    }
     val audio = audioControlsFor(mode, sleepRemainingMs, sleepAtChapterEnd, chapters, settings, viewModel)
         ?.let { controls -> if (chapters.isNavigable) controls.copy(onOpenChapters = { showNotebook = true }) else controls }
 
@@ -374,29 +449,38 @@ private fun ReaderContent(
         showNotebook = showNotebook,
         showSearchSheet = showSearchSheet,
         showDownloadFormatSheet = showDownloadFormatSheet,
-        hasActiveConflict = activeConflict != null && !dismissedConflict,
+        hasActiveConflict = showSyncConflict,
         hasDictionary = dictionary != null,
+        hasFootnote = activeFootnote != null,
         hasTextSelection = selection != null,
         isMenuOrDragActive = isChromeControlActive,
         isTouchExplorationEnabled = isTouchExplorationEnabled,
     )
 
-    LaunchedEffect(shouldAutoHide, interactionCount, isAudioPlaying) {
-        if (shouldAutoHide) {
-            delay(AUTO_HIDE_CHROME_DELAY_MS)
-            chromeVisible = false
+    // E4: playback failures always come with a message (instead of Play doing nothing).
+    LaunchedEffect(Unit) {
+        org.hello.reader.core.error.PlaybackErrors.errors.collect { err ->
+            snackbar.showSnackbar(context.getString(err.messageRes))
         }
     }
-
-    LaunchedEffect(isChromeControlActive) {
-        interactionCount++
+    LaunchedEffect(shouldAutoHide) {
+        autoHideChromeCountdown(
+            shouldAutoHide = shouldAutoHide,
+            interactions = interactions,
+            onHide = { chromeVisible = false },
+        )
     }
 
     var autoPlayAttempted by rememberSaveable { mutableStateOf(false) }
-    LaunchedEffect(sessionLoaded, initialAudioOnlyView) {
-        if (initialAudioOnlyView && sessionLoaded && !autoPlayAttempted) {
+    val sessionIsOpen = sessionLoaded && (mode is ReaderMode.ReadingOnly ||
+        mode is ReaderMode.ReadaloudSynced || mode is ReaderMode.ListeningOnly)
+    LaunchedEffect(sessionIsOpen, initialAudioOnlyView) {
+        if (sessionIsOpen && initialAudioOnlyView != null) onEntryModeHandled()
+    }
+    LaunchedEffect(sessionIsOpen, initialAudioOnlyView, showSyncConflict) {
+        if (initialAudioOnlyView == true && sessionIsOpen && !showSyncConflict && !autoPlayAttempted) {
             autoPlayAttempted = true
-            if (audio?.isPlaying != true) {
+            if (audio?.isPlaying == false) {
                 viewModel.play()
             }
         }
@@ -404,9 +488,22 @@ private fun ReaderContent(
     val hasActiveOverlay = showSettingsSheet ||
         showNotebook ||
         showDownloadFormatSheet ||
-        (activeConflict != null && !dismissedConflict) ||
-        dictionary != null
+        showSyncConflict ||
+        dictionary != null ||
+        activeFootnote != null
     val isPagedMode = settings.layoutMode == ReadingLayoutMode.PAGED
+    val isComicBook = remember(isFixedLayoutOrComic, sentences) {
+        isComicBookContent(isFixedLayoutOrComic, sentences)
+    }
+    val isComicGuidedActive = isComicBook &&
+        settings.comicReadingMode == ComicReadingMode.GUIDED_PANELS &&
+        isPagedMode &&
+        !isAudioOnly
+    val pageIsCovered = hasActiveOverlay || showSearchSheet || selection != null
+    LaunchedEffect(pageIsCovered, isAudioPlaying) { viewModel.restartReadingClock() }
+    LifecycleEventEffect(Lifecycle.Event.ON_PAUSE) { viewModel.onLifecyclePause() }
+    LifecycleEventEffect(Lifecycle.Event.ON_STOP) { viewModel.onLifecycleStop() }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) { viewModel.onLifecycleResume() }
 
     LaunchedEffect(resumedAudioNotice) {
         val notice = resumedAudioNotice
@@ -423,6 +520,7 @@ private fun ReaderContent(
         HardwareKeyDispatcher.isReaderActive = true
         onDispose {
             HardwareKeyDispatcher.isReaderActive = false
+            HardwareKeyDispatcher.isRtl = false
         }
     }
 
@@ -457,7 +555,16 @@ private fun ReaderContent(
                     val delta = kotlin.math.abs(current - page)
                     page = current
                     pageCount = total
-                    val interval = settings.fullRefreshIntervalPages
+                    val interval = if (currentPageHasImage) {
+                        DeviceProfile.recommendedImageRefreshInterval(
+                            configuredInterval = settings.fullRefreshIntervalPages,
+                            isColorEInk = DeviceProfile.isCurrentDeviceColorEInk ||
+                                settings.eInkImageFilterMode == EInkImageFilterMode.VIVID_COLOR,
+                            isEInk = settings.eInkOptimized || DeviceProfile.isCurrentDeviceEInk,
+                        )
+                    } else {
+                        settings.fullRefreshIntervalPages
+                    }
                     if (interval > 0) {
                         pagesSinceRefresh += delta
                         if (pagesSinceRefresh >= interval) {
@@ -471,6 +578,7 @@ private fun ReaderContent(
             },
             pageTurnAnimation = settings.pageTurnAnimation,
             eInkOptimized = settings.eInkOptimized,
+            eInkImageFilterMode = settings.eInkImageFilterMode,
             twoPageViewMode = settings.twoPageViewMode,
             resumedElementId = resumedElementId,
             onClearResumeHighlight = viewModel::clearResumeHighlight,
@@ -489,6 +597,11 @@ private fun ReaderContent(
             },
             fontFamilyName = settings.fontFamily.name,
             customFontUri = settings.customFontUri,
+            pageProgressionDirection = pageProgressionDirection,
+            onCurrentPageHasImageChanged = { currentPageHasImage = it },
+            comicReadingMode = settings.comicReadingMode,
+            chromeVisible = chromeVisible,
+            isComicBook = isComicBook,
             modifier = canvasModifier,
         )
     }
@@ -501,12 +614,19 @@ private fun ReaderContent(
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent(PointerEventPass.Initial)
-                        if (event.changes.isNotEmpty()) {
-                            interactionCount++
+                        if (event.type == PointerEventType.Press || event.type == PointerEventType.Release) {
+                            interactions.tryEmit(Unit)
                         }
                     }
                 }
-            },
+            }
+            .bottomBandTap(
+                enabled = !chromeVisible && !isAudioOnly && !isComicGuidedActive && selection == null && !foldableInfo.isTabletop &&
+                    (mode is ReaderMode.ReadingOnly || mode is ReaderMode.ReadaloudSynced),
+                // The footer plus the empty system bar area under it.
+                height = PageBottomPadding + WindowInsets.systemBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding(),
+                onTap = cycleProgress,
+            ),
     ) {
         // The spine of a two-page spread runs the full height of the screen, through the system bar
         // areas the pages leave empty; the pages draw the same spine over their own area.
@@ -527,7 +647,8 @@ private fun ReaderContent(
             when (val m = mode) {
                 is ReaderMode.Idle, is ReaderMode.Loading -> if (error != null) {
                     OpenBookError(
-                        detail = error,
+                        detail = error.text(),
+                        recovery = error.recovery,
                         onRetry = viewModel::retryOpen,
                         onBack = onBack,
                         modifier = Modifier.align(Alignment.Center),
@@ -570,7 +691,7 @@ private fun ReaderContent(
                                 chapterIndex = m.chapterIndex,
                                 chapterTitle = m.chapterTitle,
                                 controls = controls,
-                                onSwitchToReading = { showAudioOnlyView = false },
+                                onSwitchToReading = { viewModel.setAudioOnlyView(false) },
                                 modifier = Modifier.padding(top = ReaderTopBarHeight),
                             )
                         }
@@ -610,11 +731,12 @@ private fun ReaderContent(
                             bottomContent = {
                                 TabletopAudioControls(
                                     status = status,
+                                    onCycleProgress = cycleProgress,
                                     audio = audio,
                                     bookTitle = currentBook?.title,
                                     chapterTitle = status.chapter,
                                     onListen = null,
-                                    onToggleAudioOnlyView = { showAudioOnlyView = true },
+                                    onToggleAudioOnlyView = { viewModel.setAudioOnlyView(true) },
                                     modifier = Modifier.fillMaxSize(),
                                     onControlActiveChanged = { isChromeControlActive = it },
                                 )
@@ -626,12 +748,12 @@ private fun ReaderContent(
                     } else {
                         renderCanvas(Modifier.fillMaxSize(), activeElementId)
                         AnimatedVisibility(
-                            visible = !chromeVisible,
+                            visible = !chromeVisible && !isComicGuidedActive,
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter),
                         ) {
-                            QuietFooter(status)
+                            QuietFooter(status, overText = !isPagedMode, onCycleProgress = cycleProgress)
                         }
                     }
                 }
@@ -643,6 +765,7 @@ private fun ReaderContent(
                             bottomContent = {
                                 TabletopAudioControls(
                                     status = status,
+                                    onCycleProgress = cycleProgress,
                                     audio = audio,
                                     bookTitle = currentBook?.title,
                                     chapterTitle = status.chapter,
@@ -661,19 +784,19 @@ private fun ReaderContent(
                     } else {
                         renderCanvas(Modifier.fillMaxSize(), null)
                         AnimatedVisibility(
-                            visible = !chromeVisible,
+                            visible = !chromeVisible && !isComicGuidedActive,
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter),
                         ) {
-                            QuietFooter(status)
+                            QuietFooter(status, overText = !isPagedMode, onCycleProgress = cycleProgress)
                         }
                     }
                 }
             }
         }
 
-        if (!chromeVisible && !isAudioOnly && !foldableInfo.isTabletop && mode !is ReaderMode.Loading && mode !is ReaderMode.Idle) {
+        if (!chromeVisible && !status.isHidden && !isAudioOnly && !foldableInfo.isTabletop && mode !is ReaderMode.Loading && mode !is ReaderMode.Idle) {
             QuietProgressLine(status.progress, Modifier.align(Alignment.BottomStart))
         }
 
@@ -682,7 +805,10 @@ private fun ReaderContent(
             mode is ReaderMode.ReadaloudSynced &&
             activeElementId != null && !isActiveElementVisible
 
-        val floatingPillBottomPadding = 48.dp
+        // Measured from the same bottom as the footer's tap band, which hidden bars don't move, so the
+        // band never takes the pill's taps.
+        val floatingPillBottomPadding = WindowInsets.systemBarsIgnoringVisibility.asPaddingValues().calculateBottomPadding() +
+            PageBottomPadding + Spacing.XS
 
         if (settings.eInkOptimized) {
             if (showFloatingPill) {
@@ -690,7 +816,6 @@ private fun ReaderContent(
                     onClick = viewModel::jumpToActiveNarration,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .navigationBarsPadding()
                         .padding(bottom = floatingPillBottomPadding),
                 )
             }
@@ -699,9 +824,7 @@ private fun ReaderContent(
                 visible = showFloatingPill,
                 enter = fadeIn() + slideInVertically { it },
                 exit = fadeOut() + slideOutVertically { it },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding(),
+                modifier = Modifier.align(Alignment.BottomCenter),
             ) {
                 BackToReadingPill(
                     onClick = viewModel::jumpToActiveNarration,
@@ -733,9 +856,15 @@ private fun ReaderContent(
                 onOpenSettings = { showSettingsSheet = true },
                 onOpenSearch = { showSearchSheet = true },
                 onToggleAudioOnlyView = if (isReadaloud) {
-                    { showAudioOnlyView = !showAudioOnlyView }
+                    { viewModel.setAudioOnlyView(!showAudioOnlyView) }
                 } else null,
                 isAudioOnlyView = showAudioOnlyView,
+                isComicGuidedMode = if (isComicBook && isPagedMode && !isAudioOnly) {
+                    settings.comicReadingMode == ComicReadingMode.GUIDED_PANELS
+                } else null,
+                onToggleComicGuidedMode = {
+                    viewModel.updateSettings { it.toggleComicReadingMode() }
+                },
             )
         }
 
@@ -775,14 +904,16 @@ private fun ReaderContent(
                         ReaderMiniPlayerCard(
                             book = currentBook,
                             status = status,
+                            onCycleProgress = cycleProgress,
                             audio = audio,
-                            onOpenAudioOnlyView = { showAudioOnlyView = true },
+                            onOpenAudioOnlyView = { viewModel.setAudioOnlyView(true) },
                             isEInk = settings.eInkOptimized || org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
                             onControlActiveChanged = { isChromeControlActive = it },
                         )
                     } else {
                         ReaderToolbar(
                             status = status,
+                            onCycleProgress = cycleProgress,
                             audio = audio,
                             onListen = if (m is ReaderMode.ReadingOnly && m.book.mediaType == BookMediaType.READALOUD) {
                                 viewModel::toggleSynchronizedNarration
@@ -790,7 +921,7 @@ private fun ReaderContent(
                                 null
                             },
                             onToggleAudioOnlyView = if (m is ReaderMode.ReadaloudSynced) {
-                                { showAudioOnlyView = true }
+                                { viewModel.setAudioOnlyView(true) }
                             } else null,
                             onControlActiveChanged = { isChromeControlActive = it },
                         )
@@ -878,6 +1009,10 @@ private fun ReaderContent(
 
     dictionary?.let { state ->
         DictionaryBottomSheet(state = state, onRetry = viewModel::define, onDismiss = viewModel::dismissDictionary)
+    }
+
+    activeFootnote?.let { state ->
+        FootnoteBottomSheet(state = state, onDismiss = viewModel::dismissFootnote)
     }
 
     if (showNotebook) {
@@ -990,49 +1125,24 @@ internal data class ReaderStatus(
     val chapter: String,
     /** 0..1 */
     val progress: Float,
-    val percentLabel: String,
-    /** "2h 05m left" for audio, "Page 12 of 40" when paginated, else empty. */
-    val detail: String,
-    val pageLabel: String = "",
+    /** The line the user picked by tapping, e.g. "12m left in chapter". Empty when they picked Nothing. */
+    val label: String,
+    val isHidden: Boolean,
 )
 
 internal fun readerStatus(
     mode: ReaderMode,
-    layout: ReadingLayoutMode,
-    page: Int,
-    pageCount: Int,
+    progress: ReaderProgress,
+    choice: ReaderProgressDisplay,
     labels: Labels,
-    chapterRemainingMs: Long? = null,
-): ReaderStatus {
-    fun audioLeft(total: Long, position: Long) =
-        chapterRemainingMs?.let(labels::timeLeftInChapter) ?: labels.timeLeft((total - position).coerceAtLeast(0L))
-    fun chapterName(index: Int, title: String?) = labels.chapter(index, title)
-    val pageLabel = if (layout == ReadingLayoutMode.PAGED && pageCount > 0) labels.page(page, pageCount) else ""
-
-    return when (mode) {
-        is ReaderMode.ReadaloudSynced -> ReaderStatus(
-            chapter = chapterName(mode.chapterIndex, mode.chapterTitle),
-            progress = (mode.progressPercent / 100f).coerceIn(0f, 1f),
-            percentLabel = LibraryFormatters.percent((mode.progressPercent / 100f).coerceIn(0f, 1f)),
-            detail = audioLeft(mode.totalDurationMs, mode.audioPositionMs),
-            pageLabel = pageLabel,
-        )
-        is ReaderMode.ListeningOnly -> ReaderStatus(
-            chapter = chapterName(mode.chapterIndex, mode.chapterTitle),
-            progress = (mode.progressPercent / 100f).coerceIn(0f, 1f),
-            percentLabel = LibraryFormatters.percent((mode.progressPercent / 100f).coerceIn(0f, 1f)),
-            detail = audioLeft(mode.totalDurationMs, mode.audioPositionMs),
-            pageLabel = "",
-        )
-        is ReaderMode.ReadingOnly -> ReaderStatus(
-            chapter = chapterName(mode.chapterIndex, mode.chapterTitle),
-            progress = (mode.progressPercent / 100f).coerceIn(0f, 1f),
-            percentLabel = LibraryFormatters.percent((mode.progressPercent / 100f).coerceIn(0f, 1f)),
-            detail = pageLabel,
-            pageLabel = pageLabel,
-        )
-        else -> ReaderStatus(chapter = "", progress = 0f, percentLabel = "", detail = "", pageLabel = "")
-    }
+): ReaderStatus = when (mode) {
+    is ReaderMode.ReadaloudSynced, is ReaderMode.ReadingOnly, is ReaderMode.ListeningOnly -> ReaderStatus(
+        chapter = labels.chapter(progress.chapterIndex, progress.chapterTitle),
+        progress = progress.bookFraction.coerceIn(0f, 1f),
+        label = progress.label(choice, labels),
+        isHidden = progress.displayFor(choice) == ReaderProgressDisplay.NOTHING,
+    )
+    else -> ReaderStatus(chapter = "", progress = 0f, label = "", isHidden = false)
 }
 
 /** Saved highlights per paragraph. Pastel highlight colors are toned down on dark pages to keep text legible. */
@@ -1143,6 +1253,7 @@ private fun Context.shareMarkdown(title: String, markdown: String) {
 @Composable
 private fun OpenBookError(
     detail: String,
+    recovery: ErrorRecovery,
     onRetry: () -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
@@ -1155,20 +1266,26 @@ private fun OpenBookError(
         verticalArrangement = Arrangement.spacedBy(Spacing.S),
     ) {
         Text(stringResource(R.string.reader_open_failed_title), style = MaterialTheme.typography.headlineMedium, textAlign = TextAlign.Center)
+        // "Download it again" is only advice where that could help; otherwise the reason is the advice.
+        val mayFixItself = recovery == ErrorRecovery.RETRY
         Text(
-            stringResource(R.string.reader_open_failed_body),
+            if (mayFixItself) stringResource(R.string.reader_open_failed_body) else detail,
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
         )
         // The technical reason, small, for bug reports.
-        Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        if (mayFixItself) {
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, textAlign = TextAlign.Center)
+        }
         Row(
             Modifier.padding(top = Spacing.XS),
             horizontalArrangement = Arrangement.spacedBy(Spacing.S),
         ) {
             OutlinedButton(onClick = onBack, modifier = Modifier.height(48.dp)) { Text(stringResource(R.string.back_to_library)) }
-            Button(onClick = onRetry, modifier = Modifier.height(48.dp)) { Text(stringResource(R.string.try_again)) }
+            if (recovery != ErrorRecovery.NONE) {
+                Button(onClick = onRetry, modifier = Modifier.height(48.dp)) { Text(stringResource(R.string.try_again)) }
+            }
         }
     }
 }

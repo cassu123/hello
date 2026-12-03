@@ -1,10 +1,13 @@
 package org.hello.reader.feature.reader
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -12,6 +15,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -42,10 +46,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.Role
 import org.hello.reader.R
 import org.hello.reader.core.engine.smil.isChapterHeadingText
+import androidx.compose.foundation.layout.height
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.style.TextOverflow
+import kotlin.math.ceil
 
-/** Callbacks for the three reader gestures on a paragraph. Offsets are within the paragraph's full text. */
+/** Callbacks for the reader gestures on a paragraph. Offsets are within the paragraph's full text. */
 interface ReaderTextGestures {
     /** [positionInWindow] lets the paged reader treat the screen edges as page-turn zones. */
     fun onTap(positionInWindow: Offset)
@@ -55,6 +64,9 @@ interface ReaderTextGestures {
 
     /** [anchorInWindow] bounds the selected text, for positioning the action menu. */
     fun onSelectionEnd(sentence: ReaderSentenceItem, anchorInWindow: Rect)
+
+    /** Opens an EPUB 3 footnote/endnote sheet when the paragraph's footnote pill is tapped. */
+    fun onFootnoteClick(sentence: ReaderSentenceItem) {}
 }
 
 /**
@@ -81,6 +93,8 @@ fun ReaderTextBlock(
     verticalPadding: Dp = 4.dp,
     isResumed: Boolean = false,
     isEInk: Boolean = false,
+    /** False for the fragments of a split paragraph before the one with its last line. */
+    showFootnote: Boolean = true,
 ) {
     if (sentence.text.isBlank()) return
 
@@ -150,33 +164,76 @@ fun ReaderTextBlock(
                     .size(16.dp),
             )
         }
-        Text(
-            text = text,
-            style = effectiveStyle,
-            onTextLayout = { layout = it },
-            modifier = Modifier
-                .fillMaxWidth()
-                .onGloballyPositioned { coordinates = it }
-                .pointerInput(sentence.elementId, textOffset) {
-                    detectReaderGestures(
-                        onTap = { pos ->
-                            val origin = coordinates?.localToWindow(Offset.Zero) ?: Offset.Zero
-                            currentGestures.onTap(pos + origin)
-                        },
-                        onDoubleTap = { currentGestures.onDoubleTap(sentence) },
-                        onLongPress = { pos ->
-                            val offset = offsetAt(pos) ?: return@detectReaderGestures false
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            currentGestures.onSelectionStart(sentence, offset)
-                            true
-                        },
-                        onDrag = { pos -> offsetAt(pos)?.let { currentGestures.onSelectionExtend(sentence, it) } },
-                        onRelease = {
-                            selectionBoundsInWindow()?.let { currentGestures.onSelectionEnd(sentence, it) }
-                        },
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Text(
+                text = text,
+                style = effectiveStyle,
+                onTextLayout = { layout = it },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .onGloballyPositioned { coordinates = it }
+                    .pointerInput(sentence.elementId, textOffset) {
+                        detectReaderGestures(
+                            onTap = { pos ->
+                                val origin = coordinates?.localToWindow(Offset.Zero) ?: Offset.Zero
+                                currentGestures.onTap(pos + origin)
+                            },
+                            onDoubleTap = { currentGestures.onDoubleTap(sentence) },
+                            onLongPress = { pos ->
+                                val offset = offsetAt(pos) ?: return@detectReaderGestures false
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                currentGestures.onSelectionStart(sentence, offset)
+                                true
+                            },
+                            onDrag = { pos -> offsetAt(pos)?.let { currentGestures.onSelectionExtend(sentence, it) } },
+                            onRelease = {
+                                selectionBoundsInWindow()?.let { currentGestures.onSelectionEnd(sentence, it) }
+                            },
+                        )
+                    },
+            )
+            if (showFootnote && !sentence.footnoteText.isNullOrBlank()) {
+                val rawLabel = sentence.footnoteLabel?.trim().orEmpty()
+                val chipText = when {
+                    rawLabel.isEmpty() -> stringResource(R.string.footnote_chip)
+                    rawLabel.length <= 4 -> stringResource(R.string.footnote_chip_numbered, rawLabel)
+                    else -> rawLabel
+                }
+                val borderColor = if (isEInk) Color.Black else MaterialTheme.colorScheme.outline
+                val pillBackground = if (isEInk) {
+                    Color.Transparent
+                } else {
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+                }
+                val density = LocalDensity.current
+                val gapPx = with(density) { ceil(FootnoteChipGap.toPx()) }
+                val chipHeight = with(density) { (footnoteChipHeightPx(density) - gapPx).toDp() }
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .padding(top = with(density) { gapPx.toDp() })
+                        // Exactly the height pagination set aside for it.
+                        .height(chipHeight)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(pillBackground)
+                        .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+                        .clickable(role = Role.Button) { currentGestures.onFootnoteClick(sentence) }
+                        .padding(horizontal = 8.dp),
+                ) {
+                    Text(
+                        text = chipText,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Medium,
+                            fontSize = FootnoteChipTextSize,
+                            lineHeight = FootnoteChipLineHeight,
+                        ),
+                        color = if (isEInk) Color.Black else effectiveStyle.color,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
-                },
-        )
+                }
+            }
+        }
     }
 }
 

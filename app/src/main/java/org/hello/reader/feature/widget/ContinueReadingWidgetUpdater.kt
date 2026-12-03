@@ -12,6 +12,7 @@ import coil.request.SuccessResult
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -21,17 +22,20 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.hello.reader.app.HelloApplication
 import org.hello.reader.core.data.BookRepository
+import org.hello.reader.core.data.CoverStore
 import org.hello.reader.core.data.ReaderPreferencesRepository
 import org.hello.reader.core.database.dao.SyncCheckpointDao
 import org.hello.reader.core.engine.audio.MediaLibraryTreeBuilder
 import org.hello.reader.core.engine.audio.PlaybackSession
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.security.SecurityVault
+import org.hello.reader.core.util.CoverUriPolicy
 import org.hello.reader.core.util.DeviceProfile
 
 data class ContinueReadingWidgetData(
@@ -104,6 +108,7 @@ object ContinueReadingWidgetUpdater {
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
         onUpdateImmediate: suspend (Context) -> Unit = { updateImmediately(it) },
+        onUpdateNowPlaying: suspend (Context) -> Unit = { updateNowPlaying(it) },
     ) {
         if (initialized) return
         initialized = true
@@ -131,6 +136,15 @@ object ContinueReadingWidgetUpdater {
                             onUpdateImmediate(appContext)
                         }
                 }
+                launch {
+                    playbackSession.nowPlaying
+                        .map { Triple(it?.book?.id, it?.chapterTitle, it?.speed) }
+                        .distinctUntilChanged()
+                        .drop(1)
+                        .collect {
+                            onUpdateNowPlaying(appContext)
+                        }
+                }
             }
         }
     }
@@ -140,7 +154,7 @@ object ContinueReadingWidgetUpdater {
      * (or local books). Never leaks or displays titles/covers from inactive server profiles.
      */
     suspend fun loadWidgetData(context: Context): ContinueReadingWidgetData {
-        val app = context.applicationContext as? HelloApplication ?: return ContinueReadingWidgetData.EMPTY
+        val app = (context as? HelloApplication) ?: (context.applicationContext as? HelloApplication) ?: return ContinueReadingWidgetData.EMPTY
         val container = app.container
 
         return loadWidgetDataFromRepositories(
@@ -231,6 +245,20 @@ object ContinueReadingWidgetUpdater {
     private suspend fun updateAll(context: Context) {
         try {
             ContinueReadingWidget().updateAll(context)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // Widget host might be unavailable or uninstalled; ignore
+        }
+        updateNowPlaying(context)
+    }
+
+    /** Refreshes only the Now Playing widget (book, chapter or speed changed; play state is handled by [updateAll]). */
+    suspend fun updateNowPlaying(context: Context) {
+        try {
+            NowPlayingWidget().updateAll(context.applicationContext ?: context)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (_: Throwable) {
             // Widget host might be unavailable or uninstalled; ignore
         }
@@ -241,10 +269,10 @@ object ContinueReadingWidgetUpdater {
         book: Book,
         targetWidth: Int = DEFAULT_COVER_WIDTH,
         targetHeight: Int = DEFAULT_COVER_HEIGHT,
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        val coversDir = File(context.filesDir, "covers")
-        val extensions = listOf("jpg", "png", "webp", "jpeg")
-        val file = extensions.map { File(coversDir, "${book.id}.$it") }.firstOrNull { it.isFile && it.length() > 0L }
+        imageLoader: coil.ImageLoader? = null,
+        ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    ): Bitmap? = withContext(ioDispatcher) {
+        val file = CoverStore.findCover(context, book.id)
         if (file != null) {
             val decoded = decodeScaledBitmap(file, DEFAULT_COVER_WIDTH, DEFAULT_COVER_HEIGHT)
             if (decoded != null) {
@@ -255,7 +283,7 @@ object ContinueReadingWidgetUpdater {
         }
 
         val coverUrl = book.coverUrl
-        if (coverUrl != null && coverUrl.startsWith("file://")) {
+        if (coverUrl != null && coverUrl.startsWith("file://") && CoverUriPolicy.isAllowed(coverUrl, context)) {
             val uri = runCatching { coverUrl.toUri() }.getOrNull()
             if (uri?.path != null) {
                 val f = File(uri.path!!)
@@ -270,32 +298,32 @@ object ContinueReadingWidgetUpdater {
             }
         }
 
-        if (coverUrl.isNullOrBlank() || (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://"))) {
+        if (coverUrl.isNullOrBlank() || (!coverUrl.startsWith("http://") && !coverUrl.startsWith("https://")) ||
+            !CoverUriPolicy.isAllowed(coverUrl, context)
+        ) {
             return@withContext null
         }
 
-        val fetchedBitmap = runCatching {
-            val imageLoader = context.imageLoader
+        val fetchedBitmap = try {
+            val loader = imageLoader ?: context.imageLoader
             val request = ImageRequest.Builder(context)
                 .data(coverUrl)
                 .size(DEFAULT_COVER_WIDTH, DEFAULT_COVER_HEIGHT)
                 .allowHardware(false)
                 .build()
-            val result = imageLoader.execute(request)
+            val result = loader.execute(request)
             if (result is SuccessResult) {
                 val bitmap = (result.drawable as? BitmapDrawable)?.bitmap
                 if (bitmap != null) {
-                    runCatching {
-                        val dir = File(context.filesDir, "covers").apply { mkdirs() }
-                        val cacheFile = File(dir, "${book.id}.jpg")
-                        cacheFile.outputStream().use { out ->
-                            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
-                        }
-                    }
+                    CoverStore.writeJpeg(context, book.id, bitmap, quality = 85)
                     bitmap
                 } else null
             } else null
-        }.getOrNull()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
 
         if (fetchedBitmap != null && (targetWidth != DEFAULT_COVER_WIDTH || targetHeight != DEFAULT_COVER_HEIGHT)) {
             DownloadedBooksWidgetUpdater.scaleBitmapToRgb565(fetchedBitmap, targetWidth, targetHeight)

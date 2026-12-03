@@ -5,7 +5,9 @@ import java.io.File
 import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.engine.smil.ChapterParagraph
+import org.hello.reader.core.engine.smil.ComicAndPdfExtractor
 import org.hello.reader.core.engine.smil.EpubOverlayExtractor
+import org.hello.reader.core.engine.smil.NarrationAnchors
 import org.hello.reader.core.engine.smil.SmilParNode
 import org.hello.reader.core.engine.smil.SmilSyncEngine
 import org.hello.reader.core.model.Book
@@ -21,6 +23,8 @@ data class LoadedBookContent(
     val audioTracks: List<AudioTrackItem> = emptyList(),
     val tocTitles: Map<String, String> = emptyMap(),
     val chapters: BookChapters = BookChapters.EMPTY,
+    val isFixedLayoutOrComic: Boolean = false,
+    val pageProgressionDirection: String = "ltr",
 )
 
 object BookContentLoader {
@@ -82,21 +86,36 @@ object BookContentLoader {
         textPath: String? = book.localFilePath,
         audioPath: String? = book.localAudioPath,
         cacheDir: File? = null,
+        checkCancelled: () -> Unit = {},
     ): LoadedBookContent? {
         val standaloneTracks = resolveAudioTracks(audioPath)
         val standaloneAudio = standaloneTracks.firstOrNull()
 
-        val epubFile = textPath
+        val sourceFile = textPath
             ?.takeIf { it.isNotBlank() }
             ?.let(::File)
-            ?.takeIf { it.isFile && it.name.endsWith(".epub", ignoreCase = true) }
+            ?.takeIf { it.isFile }
+        val lowerName = sourceFile?.name?.lowercase().orEmpty()
 
-        if (epubFile != null) {
-            val extracted = EpubOverlayExtractor.extract(
-                epubFile = epubFile,
-                audioOutputDir = if (standaloneAudio == null) epubFile.parentFile else null,
-                cacheDir = cacheDir,
-            )
+        if (sourceFile != null && (lowerName.endsWith(".epub") || lowerName.endsWith(".cbz") || lowerName.endsWith(".pdf"))) {
+            val extracted = when {
+                lowerName.endsWith(".epub") -> EpubOverlayExtractor.extract(
+                    epubFile = sourceFile,
+                    audioOutputDir = if (standaloneAudio == null) sourceFile.parentFile else null,
+                    cacheDir = cacheDir,
+                )
+                lowerName.endsWith(".cbz") -> ComicAndPdfExtractor.extractCbz(
+                    cbzFile = sourceFile,
+                    cacheDir = cacheDir,
+                    checkCancelled = checkCancelled,
+                )
+                lowerName.endsWith(".pdf") -> ComicAndPdfExtractor.extractPdf(
+                    pdfFile = sourceFile,
+                    cacheDir = cacheDir,
+                    checkCancelled = checkCancelled,
+                )
+                else -> null
+            }
             if (extracted != null && extracted.sentences.isNotEmpty()) {
                 val items = extracted.sentences.map { seg ->
                     ReaderSentenceItem(
@@ -108,6 +127,16 @@ object BookContentLoader {
                         isChapterStart = seg.isChapterStart,
                         chapterTitle = seg.chapterTitle,
                         rawHtmlId = seg.rawHtmlId,
+                        imagePath = seg.imageFile?.absolutePath,
+                        imageWidth = seg.imageWidth,
+                        imageHeight = seg.imageHeight,
+                        isFullPageImage = seg.isFullPageImage,
+                        imageAlt = seg.imageAlt,
+                        footnoteText = seg.footnoteText,
+                        footnoteLabel = seg.footnoteLabel,
+                        aliases = seg.aliases,
+                        savedTexts = seg.savedTexts,
+                        noteIds = seg.noteIds,
                     )
                 }
                 val primaryAudio = standaloneAudio ?: extracted.extractedAudioFile
@@ -122,11 +151,27 @@ object BookContentLoader {
                 } else {
                     emptyList()
                 }
+                // A comic or PDF opens with the book's title unless it names its first page itself. The file
+                // can't name it: Hello stores it under the book's id.
+                val tocTitles = if (lowerName.endsWith(".epub")) {
+                    extracted.tocTitles
+                } else {
+                    val firstPage = items.first().textHref
+                    if (firstPage in extracted.tocTitles) extracted.tocTitles else mapOf(firstPage to book.title) + extracted.tocTitles
+                }
                 val chapters = BookChapters.build(
                     paragraphs = items.map {
-                        ChapterParagraph(it.elementId, it.textHref, it.text, it.clipBeginMs, it.clipEndMs)
+                        ChapterParagraph(
+                            elementId = it.elementId,
+                            textHref = it.textHref,
+                            text = it.text,
+                            clipBeginMs = it.clipBeginMs,
+                            clipEndMs = it.clipEndMs,
+                            isChapterStart = it.isChapterStart,
+                            chapterTitle = it.chapterTitle,
+                        )
                     },
-                    tocTitles = extracted.tocTitles,
+                    tocTitles = tocTitles,
                     timed = (primaryAudio != null || tracks.isNotEmpty()) && book.mediaType != BookMediaType.EBOOK_ONLY,
                 )
                 return LoadedBookContent(
@@ -134,14 +179,16 @@ object BookContentLoader {
                     sentences = items,
                     audioFile = primaryAudio,
                     audioTracks = tracks,
-                    tocTitles = extracted.tocTitles,
+                    tocTitles = tocTitles,
                     chapters = chapters,
+                    isFixedLayoutOrComic = extracted.isFixedLayoutOrComic,
+                    pageProgressionDirection = extracted.pageProgressionDirection,
                 )
             }
         } else if (standaloneTracks.isNotEmpty() && (book.mediaType == BookMediaType.AUDIO_ONLY || book.hasAudiobook)) {
             val audioDir = audioPath?.let(::File)?.takeIf { it.isDirectory }
             val tracks = buildAudioTrackItems(standaloneTracks, audioDir, book.durationSeconds)
-            val chapters = BookChapters.buildFromTracks(tracks)
+            val chapters = BookChapters.buildFromTracks(tracks, book.title)
             return LoadedBookContent(
                 smilNodes = emptyList(),
                 sentences = emptyList(),
@@ -188,11 +235,14 @@ object BookContentLoader {
 
             val matchedSentence = content.sentences.firstOrNull {
                 it.elementId == sentenceId || (it.rawHtmlId != null && it.rawHtmlId == sentenceId)
-            }
+            } ?: content.sentences.firstOrNull { sentenceId in it.aliases }
             if (matchedSentence != null) {
                 val sentenceRange = smilEngine.lookupTimeRange(matchedSentence.elementId, matchedSentence.textHref)
                 if (sentenceRange != null) return sentenceRange.clipBeginMs
                 if (matchedSentence.clipBeginMs > 0L) return matchedSentence.clipBeginMs
+                // Pictures and front matter have no narration of their own.
+                val anchors = NarrationAnchors(content.sentences.map { it.elementId to it.textHref }, content.smilNodes)
+                anchors.nodeFor(matchedSentence.elementId)?.let { return it.clipBeginMs }
             }
         }
 

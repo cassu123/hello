@@ -212,4 +212,42 @@ class PageCurlStateTest {
         // progress = 0.10 -> turnAmount = 0.90 >= 0.40 -> completes with 0 velocity
         assertTrue(state.shouldCompleteTurn(progress = 0.10f, velocityX = 0f))
     }
+
+    @Test
+    fun `H1 single page 60 percent drags complete in both directions at 250 500 and 1400 ms for LTR and RTL`() {
+        val pageW = 1000f
+        val pageH = 1600f
+        val dragDist = 600f // 60% of screen width (typical swipe)
+        for (isRtl in listOf(false, true)) {
+            for (dragSign in listOf(-1f, 1f)) {
+                for (durationMs in listOf(250, 500, 1400)) {
+                    val state = PageCurlState(spreadCount = 6, isDualPage = false)
+                    val steps = 10
+                    val stepX = (dragDist * dragSign) / steps
+                    val started = state.onDragStarted(
+                        downPos = Offset(if (dragSign < 0f) 800f else 200f, 800f),
+                        dragDelta = Offset(stepX, 0f),
+                        currentSpreadIndex = 3,
+                        totalHeight = pageH,
+                        leafWidth = pageW,
+                        isRtl = isRtl,
+                    )
+                    assertTrue("Drag should start (isRtl=$isRtl sign=$dragSign dur=$durationMs)", started)
+                    repeat(steps - 1) {
+                        state.onDragDelta(Offset(stepX, 0f), leafWidth = pageW, totalHeight = pageH)
+                    }
+                    val curl = CurlGeometry.compute(
+                        pageSize = androidx.compose.ui.geometry.Size(pageW, pageH),
+                        corner = state.activeCorner,
+                        touch = state.touchPos,
+                    )
+                    val velocityX = (dragDist * dragSign) / (durationMs / 1000f)
+                    assertTrue(
+                        "60% screen drag must complete turn (isRtl=$isRtl sign=$dragSign dur=${durationMs}ms progress=${curl.progress} vel=$velocityX)",
+                        state.shouldCompleteTurn(curl.progress, velocityX),
+                    )
+                }
+            }
+        }
+    }
 }

@@ -1,7 +1,10 @@
 package org.hello.reader.core.data
 
+import org.hello.reader.core.util.SafePaths
 import androidx.room.withTransaction
 import java.io.File
+import java.time.Instant
+import java.time.format.DateTimeParseException
 import org.hello.reader.core.database.HelloDatabase
 import org.hello.reader.core.database.converter.DatabaseConverters
 import org.hello.reader.core.database.dao.BookDao
@@ -14,6 +17,10 @@ import org.hello.reader.core.database.entity.BookEntity
 import org.hello.reader.core.database.entity.CollectionEntity
 import org.hello.reader.core.database.entity.SeriesEntity
 import org.hello.reader.core.database.entity.SyncCheckpointEntity
+import org.hello.reader.core.engine.BookContentCache
+import org.hello.reader.core.error.AppErrorException
+import org.hello.reader.core.error.toAppError
+import org.hello.reader.core.util.AppLog
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookCollection
 import org.hello.reader.core.model.BookMediaType
@@ -33,6 +40,7 @@ import org.hello.reader.core.model.SyncConflict
 import org.hello.reader.core.model.groupCollectionBooks
 import org.hello.reader.core.network.NetworkModule
 import org.hello.reader.core.network.NoActiveServerException
+import org.hello.reader.core.network.PositionSyncScope
 import org.hello.reader.core.network.StorytellerApi
 import org.hello.reader.core.network.model.CatalogParser
 import org.hello.reader.core.network.model.ReadiumLocationsDto
@@ -50,6 +58,8 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -92,9 +102,13 @@ class BookRepository(
 
     private val effectiveDownloadDao get() = downloadDao ?: database?.bookDownloadDao()
 
+    // Serialize requests for a book without delaying local saves behind the network.
+    private val positionSyncLocks = Array(16) { Mutex() }
+    private val checkpointLock = Mutex()
+
     private val _pendingConflicts = MutableStateFlow<List<SyncConflict>>(emptyList())
 
-    /** Unresolved >60s position conflicts awaiting user selection in the UI dialog. */
+    /** Position conflicts awaiting the reader’s choice. */
     val pendingConflicts: StateFlow<List<SyncConflict>> = _pendingConflicts.asStateFlow()
 
     /** Observes all books for the currently active server profile, plus any imported local books. */
@@ -239,7 +253,9 @@ class BookRepository(
                 readingStatus = if (remote.readingStatus?.lowercase() in listOf("none", "no status", "")) "to_read" else remote.readingStatus,
                 readingStatusLabel = if (remote.readingStatus?.lowercase() in listOf("none", "no status", "")) "To read" else remote.readingStatusLabel,
                 statusUuid = remote.statusUuid ?: existing?.statusUuid,
-                rating = remote.rating ?: existing?.rating,
+                // E5: an unsynced local rating wins until it has reached the server.
+                rating = if (existing?.ratingDirty == true) existing.rating else (remote.rating ?: existing?.rating),
+                ratingDirty = existing?.ratingDirty ?: false,
                 publicationDate = remote.publicationDate ?: existing?.publicationDate,
                 language = remote.language ?: existing?.language,
                 publisher = remote.publisher ?: existing?.publisher,
@@ -295,11 +311,13 @@ class BookRepository(
             bookDao.healInvalidReadingStatuses()
         }
 
+        // E5: the server is reachable now, so retry any ratings that didn't get through earlier.
+        pushDirtyRatings()
         Result.success(mergedEntities.map { it.toDomain(converters) })
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Throwable) {
-        Result.failure(e)
+        Result.failure(AppErrorException(e.toAppError(), e))
     }
 
     /** Observes all series for the active server profile. */
@@ -431,8 +449,8 @@ class BookRepository(
         bookDao.updateLastOpenedAt(bookId, profile.id, profile.userId, now)
     }
 
-    /** Marks a book as [DownloadStatus.QUEUED] in Room immediately when a download is requested. */
-    suspend fun markDownloadQueued(book: Book) {
+    /** Marks a book (and its per-format download row) as [DownloadStatus.QUEUED] in Room immediately when a download is requested. */
+    suspend fun markDownloadQueued(book: Book, format: BookMediaType? = null) {
         val userId = book.userId.ifEmpty { vault.activeProfile.value?.userId.orEmpty() }
         bookDao.updateDownloadProgress(
             bookId = book.id,
@@ -441,6 +459,27 @@ class BookRepository(
             status = DownloadStatus.QUEUED,
             progress = 0f,
         )
+        val dao = effectiveDownloadDao ?: return
+        val targetFormat = format ?: book.mediaType
+        val existing = dao.getDownload(book.id, book.serverId, userId, targetFormat)
+        if (existing?.downloadStatus != DownloadStatus.DOWNLOADED) {
+            val now = clock()
+            dao.upsertDownload(
+                BookDownloadEntity(
+                    bookId = book.id,
+                    serverId = book.serverId,
+                    userId = userId,
+                    format = targetFormat,
+                    localPath = existing?.localPath.orEmpty(),
+                    sizeBytes = existing?.sizeBytes ?: 0L,
+                    downloadStatus = DownloadStatus.QUEUED,
+                    downloadProgress = 0f,
+                    sha256 = existing?.sha256,
+                    createdAt = existing?.createdAt ?: now,
+                    updatedAt = now,
+                ),
+            )
+        }
     }
 
     /** Updates the media type of a book in Room (e.g. when the user downloads it as EBOOK_ONLY or AUDIO_ONLY). */
@@ -453,9 +492,12 @@ class BookRepository(
     suspend fun markDownloadCancelled(book: Book) {
         val userId = book.userId.ifEmpty { vault.activeProfile.value?.userId.orEmpty() }
         val currentBook = bookDao.getBookById(book.id, book.serverId, userId)
-        val remaining = effectiveDownloadDao?.getDownloadsForBook(book.id, book.serverId, userId)
-            ?.filter { it.downloadStatus == DownloadStatus.DOWNLOADED }
-            .orEmpty()
+        val dao = effectiveDownloadDao
+        val allDownloads = dao?.getDownloadsForBook(book.id, book.serverId, userId).orEmpty()
+        allDownloads.filter { it.downloadStatus != DownloadStatus.DOWNLOADED }.forEach { stale ->
+            dao?.deleteDownload(book.id, book.serverId, userId, stale.format)
+        }
+        val remaining = allDownloads.filter { it.downloadStatus == DownloadStatus.DOWNLOADED }
 
         val readaloudDownload = remaining.firstOrNull { it.format == BookMediaType.READALOUD }
         val ebookDownload = remaining.firstOrNull { it.format == BookMediaType.EBOOK_ONLY }
@@ -583,20 +625,36 @@ class BookRepository(
         val profile = vault.activeProfile.value
         val serverId = if (isLocal) LocalLibrary.SERVER_ID else (profile?.id ?: LocalLibrary.SERVER_ID)
         val userId = if (isLocal) LocalLibrary.USER_ID else (profile?.userId ?: LocalLibrary.USER_ID)
-        bookDao.updateBookRating(bookId, serverId, userId, rating)
+        // E5: marked unsynced first, so a failed push is retried and never overwritten by a refresh.
+        val needsPush = profile != null && !isLocal
+        bookDao.updateBookRating(bookId, serverId, userId, rating, dirty = needsPush)
+        if (needsPush && pushRating(bookId, rating, profile!!)) {
+            bookDao.markRatingSynced(bookId, serverId, userId)
+        }
+    }
 
-        if (profile != null && !isLocal) {
-            try {
-                val bookUuid = serverBookUuid(bookId, profile)
-                if (rating == null || rating <= 0f) {
-                    api.deleteBookRating(bookUuid)
-                } else {
-                    api.setBookRating(bookUuid, mapOf("rating" to rating))
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                // Preserved in local Room
+    /** Sends one rating to the server. True only if the server accepted it. */
+    private suspend fun pushRating(bookId: String, rating: Float?, profile: ServerProfile): Boolean = try {
+        val bookUuid = serverBookUuid(bookId, profile)
+        val response = if (rating == null || rating <= 0f) {
+            api.deleteBookRating(bookUuid)
+        } else {
+            api.setBookRating(bookUuid, mapOf("rating" to rating))
+        }
+        response.isSuccessful
+    } catch (e: kotlinx.coroutines.CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        org.hello.reader.core.util.AppLog.w("BookRepository", "Rating push failed; will retry on next refresh", e)
+        false
+    }
+
+    /** E5: retries ratings that haven't reached the server yet (called after each catalog refresh). */
+    suspend fun pushDirtyRatings() {
+        val profile = vault.activeProfile.value ?: return
+        for (entity in bookDao.getDirtyRatings(profile.id, profile.userId)) {
+            if (pushRating(entity.id, entity.rating, profile)) {
+                bookDao.markRatingSynced(entity.id, profile.id, profile.userId)
             }
         }
     }
@@ -752,11 +810,13 @@ class BookRepository(
     suspend fun removeDownload(book: Book, format: BookMediaType? = null) {
         val userId = book.userId.ifEmpty { vault.activeProfile.value?.userId.orEmpty() }
         val downloadDao = effectiveDownloadDao
+        val cacheSiblingDir = filesDir?.parentFile?.let { File(it, "cache") }
         if (format != null) {
             val currentBook = bookDao.getBookById(book.id, book.serverId, userId)
             val download = downloadDao?.getDownload(book.id, book.serverId, userId, format)
             if (download != null) {
-                File(download.localPath).deleteRecursively()
+                BookContentCache.evictForSourcePaths(listOf(download.localPath), cacheSiblingDir, filesDir)
+                SafePaths.deleteInsideAppDirs(filesDir, download.localPath)
                 downloadDao.deleteDownload(book.id, book.serverId, userId, format)
             } else {
                 val legacyPath = if (format == BookMediaType.AUDIO_ONLY) {
@@ -765,7 +825,8 @@ class BookRepository(
                     currentBook?.localFilePath ?: book.localFilePath
                 }
                 if (legacyPath != null) {
-                    File(legacyPath).deleteRecursively()
+                    BookContentCache.evictForSourcePaths(listOf(legacyPath), cacheSiblingDir, filesDir)
+                    SafePaths.deleteInsideAppDirs(filesDir, legacyPath)
                 }
             }
             val remaining = downloadDao?.getDownloadsForBook(book.id, book.serverId, userId)
@@ -822,13 +883,22 @@ class BookRepository(
             )
         } else {
             val downloads = downloadDao?.getDownloadsForBook(book.id, book.serverId, userId) ?: emptyList()
+            BookContentCache.evictForSourcePaths(
+                downloads.map { it.localPath } + listOf(book.localFilePath, book.localAudioPath),
+                cacheSiblingDir,
+                filesDir,
+            )
             for (d in downloads) {
-                File(d.localPath).deleteRecursively()
+                SafePaths.deleteInsideAppDirs(filesDir, d.localPath)
             }
             val baseDir = filesDir
             if (baseDir != null) {
                 val bookDir = org.hello.reader.core.download.BookDownloadWorker.bookDirectory(baseDir, book.serverId, book.id)
-                if (bookDir.exists()) bookDir.deleteRecursively()
+                if (bookDir != null) {
+                    if (bookDir.exists()) bookDir.deleteRecursively()
+                } else {
+                    AppLog.w("BookRepository", "Refusing to delete unsafe book directory path for bookId=${book.id}, serverId=${book.serverId}")
+                }
             }
             downloadDao?.deleteDownloadsForBook(book.id, book.serverId, userId)
             bookDao.clearDownloadPaths(
@@ -851,109 +921,158 @@ class BookRepository(
         return totalFreed
     }
 
-    /**
-     * Saves a local reading/listening checkpoint in Room (marked `isDirty = true`)
-     * and attempts an immediate upstream push to Storyteller if a server profile is active.
-     */
+    /** Saves progress locally before attempting to upload it to Storyteller. */
     suspend fun saveCheckpoint(checkpoint: SyncCheckpoint) {
-        val now = clock()
-        // Local books never sync. Server books stay dirty while offline/disconnected so they push later.
-        val isLocal = checkpoint.serverId == LocalLibrary.SERVER_ID
-        val dirty = checkpoint.copy(updatedAt = now, isDirty = !isLocal)
-        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(dirty))
-        bookDao.updateLastOpenedAt(checkpoint.bookId, checkpoint.serverId, checkpoint.userId, now)
-        onCheckpointSaved?.invoke(dirty)
-        val active = vault.activeProfile.value
-        if (!isLocal && active != null && active.id == checkpoint.serverId) {
-            pushCheckpointInternal(dirty)
+        val stored = checkpointLock.withLock {
+            val previous = storedCheckpoint(checkpoint.bookId, checkpoint.serverId, checkpoint.userId)
+            if (previous != null && checkpoint.copy(updatedAt = previous.updatedAt, isDirty = previous.isDirty) == previous) {
+                // Periodic and lifecycle saves must not make an unchanged position newer than the cloud.
+                return@withLock previous
+            }
+            val now = clock()
+            val updated = checkpoint.copy(updatedAt = now, isDirty = checkpoint.serverId != LocalLibrary.SERVER_ID)
+            checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(updated))
+            bookDao.updateLastOpenedAt(updated.bookId, updated.serverId, updated.userId, now)
+            onCheckpointSaved?.invoke(updated)
+            val conflict = pendingConflict(updated.bookId, updated.serverId, updated.userId)
+            if (conflict != null) recordConflict(conflict.copy(local = updated))
+            updated
+        }
+        val profile = vault.activeProfile.value ?: return
+        if (stored.isDirty && matchesProfile(stored, profile)) {
+            positionSyncLock(stored.bookId).withLock { pushIfCurrent(stored, profile) }
         }
     }
 
     /**
-     * Synchronizes a book's checkpoint with the server.
-     * - A local position that is already synced simply follows a newer server position.
-     * - Only unsynced local progress that the server has since overtaken with a clearly different
-     *   position becomes a [SyncConflict] in [pendingConflicts] for the reader to ask about.
-     * - Otherwise pushes any dirty local state.
+     * Compares this device's saved position with Storyteller's. A distinct newer cloud position
+     * stays pending until the reader chooses which one to use.
      */
     suspend fun syncBookPosition(bookId: String): Result<SyncCheckpoint?> = try {
-        // Local books have no server copy: never ask a Storyteller server about them.
-        if (LocalLibrary.isLocalBookId(bookId)) {
-            Result.success(checkpointDao.getCheckpoint(bookId, LocalLibrary.SERVER_ID, LocalLibrary.USER_ID)?.toDomain())
+        val result = if (LocalLibrary.isLocalBookId(bookId)) {
+            storedCheckpoint(bookId, LocalLibrary.SERVER_ID, LocalLibrary.USER_ID)
         } else {
             val profile = vault.activeProfile.value
-            if (profile == null) {
-                Result.success(null)
-            } else {
-                val local = checkpointDao.getCheckpoint(bookId, profile.id, profile.userId)?.toDomain()
+            if (profile == null) null else positionSyncLock(bookId).withLock {
+                if (!isActiveProfile(profile)) return@withLock null
+                val beforePull = storedCheckpoint(bookId, profile.id, profile.userId)
                 val remote = pullRemotePosition(bookId, profile)
-
-                val resolved = when {
-                    local != null && remote != null -> {
-                        val remoteIsNewer = remote.updatedAt > local.updatedAt
-                        when {
-                            !local.isDirty && remoteIsNewer -> {
-                                checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(remote))
-                                remote
-                            }
-                            !local.isDirty -> local
-                            remoteIsNewer && local.conflictsWith(remote) -> {
-                                recordConflict(SyncConflict(bookId = bookId, local = local, remote = remote))
-                                local
-                            }
-                            else -> {
-                                pushCheckpointInternal(local)
-                                local
-                            }
-                        }
-                    }
-                    local == null && remote != null -> {
-                        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(remote))
-                        remote
-                    }
-                    local != null -> {
-                        if (local.isDirty) pushCheckpointInternal(local)
-                        local
-                    }
-                    else -> null
+                if (!isActiveProfile(profile)) return@withLock null
+                val resolved = checkpointLock.withLock {
+                    val current = storedCheckpoint(bookId, profile.id, profile.userId)
+                    // A reader can turn a page or pause playback while the request is in flight.
+                    reconcilePosition(current, remote, allowAdoption = current == beforePull)
                 }
-                Result.success(resolved)
+                if (resolved?.isDirty == true) {
+                    pushIfCurrent(resolved, profile)
+                    storedCheckpoint(bookId, profile.id, profile.userId)
+                } else resolved
             }
         }
+        Result.success(result)
     } catch (e: kotlinx.coroutines.CancellationException) {
         throw e
     } catch (e: Throwable) {
         Result.failure(e)
     }
 
+    private suspend fun reconcilePosition(
+        local: SyncCheckpoint?,
+        remote: SyncCheckpoint?,
+        allowAdoption: Boolean = true,
+    ): SyncCheckpoint? {
+        if (remote == null) return local
+        if (local != null) {
+            if (remote.updatedAt <= local.updatedAt) return local
+            if (local.conflictsWith(remote)) {
+                recordConflict(SyncConflict(local.bookId, local, remote))
+                return local
+            }
+            if (pendingConflict(local.bookId, local.serverId, local.userId) != null) return local
+        }
+        if (!allowAdoption) return local
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(remote))
+        return remote
+    }
+
+    fun observePositionConflict(bookId: String): Flow<SyncConflict?> =
+        combine(pendingConflicts, vault.activeProfile) { conflicts, profile ->
+            profile?.let { active ->
+                conflicts.firstOrNull { it.bookId == bookId && matchesProfile(it.local, active) }
+            }
+        }
+
     internal fun recordConflict(conflict: SyncConflict) {
+        val local = conflict.local
         _pendingConflicts.update { current ->
-            current.filterNot { it.bookId == conflict.bookId } + conflict
+            current.filterNot { it.matchesPosition(local.bookId, local.serverId, local.userId) } + conflict
         }
     }
 
-    /**
-     * Resolves a >60s [SyncConflict] after the user picks either the remote or local position.
-     */
+    /** Keeps the position picked by the reader even if the network is unavailable. */
     suspend fun resolveConflict(bookId: String, useRemote: Boolean): SyncCheckpoint? {
-        val conflict = _pendingConflicts.value.firstOrNull { it.bookId == bookId } ?: return null
-        _pendingConflicts.update { list -> list.filterNot { it.bookId == bookId } }
+        val profile = vault.activeProfile.value ?: return null
+        return positionSyncLock(bookId).withLock {
+            if (!isActiveProfile(profile)) return@withLock null
+            val chosen = checkpointLock.withLock choose@{
+                val conflict = pendingConflict(bookId, profile.id, profile.userId) ?: return@choose null
+                val selected = if (useRemote) conflict.remote else {
+                    val cloudTimestamp = conflict.remote.updatedAt.coerceAtMost(Long.MAX_VALUE - 1)
+                    val timestamp = maxOf(clock(), conflict.local.updatedAt, cloudTimestamp + 1)
+                    conflict.local.copy(isDirty = true, updatedAt = timestamp)
+                }
+                checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(selected))
+                _pendingConflicts.update { list ->
+                    list.filterNot { it.matchesPosition(bookId, profile.id, profile.userId) }
+                }
+                selected
+            } ?: return@withLock null
 
-        return if (useRemote) {
-            val chosen = conflict.remote.copy(isDirty = false, updatedAt = clock())
-            checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(chosen))
+            if (chosen.isDirty) pushIfCurrent(chosen, profile)
             chosen
-        } else {
-            val chosen = conflict.local.copy(isDirty = true, updatedAt = clock())
-            checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(chosen))
-            pushCheckpointInternal(chosen)
-            chosen
+        }
+    }
+
+    private fun positionSyncLock(bookId: String): Mutex =
+        positionSyncLocks[Math.floorMod(bookId.hashCode(), positionSyncLocks.size)]
+
+    private fun isActiveProfile(profile: ServerProfile): Boolean =
+        vault.activeProfile.value?.let { it.id == profile.id && it.userId == profile.userId } == true
+
+    private fun matchesProfile(checkpoint: SyncCheckpoint, profile: ServerProfile): Boolean =
+        checkpoint.serverId == profile.id && checkpoint.userId == profile.userId
+
+    private suspend fun storedCheckpoint(bookId: String, serverId: String, userId: String): SyncCheckpoint? =
+        checkpointDao.getCheckpoint(bookId, serverId, userId)?.toDomain()
+
+    private fun SyncConflict.matchesPosition(bookId: String, serverId: String, userId: String): Boolean =
+        this.bookId == bookId && local.serverId == serverId && local.userId == userId
+
+    private fun pendingConflict(bookId: String, serverId: String, userId: String): SyncConflict? =
+        pendingConflicts.value.firstOrNull { it.matchesPosition(bookId, serverId, userId) }
+
+    private suspend fun pushIfCurrent(checkpoint: SyncCheckpoint, profile: ServerProfile) {
+        val (bookId, serverId, userId) = checkpoint
+        val canPush = checkpointLock.withLock {
+            pendingConflict(bookId, serverId, userId) == null &&
+                storedCheckpoint(bookId, serverId, userId) == checkpoint
+        }
+        if (canPush && isActiveProfile(profile)) pushCheckpointInternal(checkpoint, profile)
+    }
+
+    private suspend fun markSyncedIfCurrent(checkpoint: SyncCheckpoint) {
+        val (bookId, serverId, userId) = checkpoint
+        checkpointLock.withLock {
+            if (storedCheckpoint(bookId, serverId, userId) == checkpoint) {
+                checkpointDao.markSynced(bookId, serverId, userId)
+            }
         }
     }
 
     private suspend fun pullRemotePosition(bookId: String, profile: ServerProfile): SyncCheckpoint? {
+        val scope = PositionSyncScope(profile.id, profile.userId)
         val v2Response = try {
-            api.getBookPosition(bookId)
+            api.getBookPosition(bookId, scope)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -964,15 +1083,16 @@ class BookRepository(
             val parsed = parseV2PositionPayload(raw, bookId, profile.id, profile.userId)
             if (parsed != null) return parsed
         }
+        if (!isActiveProfile(profile)) return null
         val v1Response = try {
-            api.pullSyncCheckpoint(bookId)
+            api.pullSyncCheckpoint(bookId, scope)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (_: Exception) {
             null
         }
         return if (v1Response != null && v1Response.isSuccessful) {
-            v1Response.body()?.toDomain(profile.id, profile.userId)
+            v1Response.body()?.takeIf { it.bookId == bookId }?.toDomain(profile.id, profile.userId)
         } else {
             null
         }
@@ -994,8 +1114,8 @@ class BookRepository(
             } ?: return null
 
             if (posObj.containsKey("book_id") || posObj.containsKey("reading_cfi") || posObj.containsKey("audio_position_ms")) {
-                val dto = NetworkModule.json.decodeFromString(SyncCheckpointDto.serializer(), trimmed)
-                return dto.toDomain(serverId, userId)
+                val dto = NetworkModule.json.decodeFromJsonElement(SyncCheckpointDto.serializer(), posObj)
+                return dto.takeIf { it.bookId == bookId }?.toDomain(serverId, userId)
             }
 
             val locatorObj = (posObj["locator"] as? JsonObject) ?: posObj
@@ -1011,11 +1131,9 @@ class BookRepository(
                 ?: 0f
             val percent = (totalProgression * 100f).coerceIn(0f, 100f)
 
-            val rawTimestamp = (posObj["timestamp"] as? JsonPrimitive)?.longOrNull
-                ?: (posObj["updated_at"] as? JsonPrimitive)?.longOrNull
-                ?: (posObj["updatedAt"] as? JsonPrimitive)?.longOrNull
-                ?: clock()
-            val timestampMs = if (rawTimestamp in 1L..9_999_999_999L) rawTimestamp * 1000L else rawTimestamp
+            val timestampMs = sequenceOf("timestamp", "updated_at", "updatedAt")
+                .mapNotNull { parsePositionTimestamp(posObj[it] as? JsonPrimitive) }
+                .firstOrNull() ?: 0L
 
             val initialAudioMs = if (activeSentenceId?.startsWith("t=") == true) {
                 val sec = activeSentenceId.removePrefix("t=").toDoubleOrNull() ?: 0.0
@@ -1041,7 +1159,25 @@ class BookRepository(
         }
     }
 
-    private suspend fun pushCheckpointInternal(checkpoint: SyncCheckpoint): Boolean {
+    private fun parsePositionTimestamp(value: JsonPrimitive?): Long? {
+        val raw = value?.contentOrNull ?: return null
+        val number = raw.toDoubleOrNull()
+        if (number != null) {
+            if (!number.isFinite() || number <= 0.0) return null
+            val millis = if (number < 10_000_000_000.0) number * 1_000 else number
+            return millis.takeIf { it < Long.MAX_VALUE.toDouble() }?.toLong()
+        }
+        return try {
+            Instant.parse(raw).toEpochMilli().takeIf { it > 0L }
+        } catch (_: DateTimeParseException) {
+            null
+        } catch (_: ArithmeticException) {
+            null
+        }
+    }
+
+    private suspend fun pushCheckpointInternal(checkpoint: SyncCheckpoint, profile: ServerProfile): Boolean {
+        val scope = PositionSyncScope(profile.id, profile.userId)
         return try {
             val totalProg = (checkpoint.progressPercent / 100f).coerceIn(0f, 1f)
             val isAudio = checkpoint.activeSentenceId?.startsWith("t=") == true ||
@@ -1077,7 +1213,7 @@ class BookRepository(
             )
 
             val v2Response = try {
-                api.postBookPosition(checkpoint.bookId, v2Payload)
+                api.postBookPosition(checkpoint.bookId, v2Payload, scope)
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (_: Exception) {
@@ -1086,19 +1222,16 @@ class BookRepository(
 
             if (v2Response != null) {
                 if (v2Response.isSuccessful) {
-                    checkpointDao.markSynced(checkpoint.bookId, checkpoint.serverId, checkpoint.userId)
+                    markSyncedIfCurrent(checkpoint)
                     return true
                 }
                 if (v2Response.code() == 409) {
-                    val profile = vault.activeProfile.value
-                    if (profile != null) {
-                        val remote = pullRemotePosition(checkpoint.bookId, profile)
-                        if (remote != null) {
-                            if (checkpoint.conflictsWith(remote)) {
-                                recordConflict(SyncConflict(bookId = checkpoint.bookId, local = checkpoint, remote = remote))
-                            } else if (remote.updatedAt > checkpoint.updatedAt) {
-                                checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(remote))
-                            }
+                    if (!isActiveProfile(profile)) return false
+                    val remote = pullRemotePosition(checkpoint.bookId, profile)
+                    if (remote != null && isActiveProfile(profile)) {
+                        checkpointLock.withLock {
+                            val current = storedCheckpoint(checkpoint.bookId, checkpoint.serverId, checkpoint.userId)
+                            reconcilePosition(current, remote, allowAdoption = current == checkpoint)
                         }
                     }
                     return false
@@ -1109,6 +1242,7 @@ class BookRepository(
             }
 
             // Fallback for v1 servers
+            if (!isActiveProfile(profile)) return false
             val response = api.pushSyncCheckpoint(
                 SyncCheckpointDto(
                     bookId = checkpoint.bookId,
@@ -1121,9 +1255,10 @@ class BookRepository(
                     progressPercent = checkpoint.progressPercent,
                     timestamp = checkpoint.updatedAt,
                 ),
+                scope,
             )
             if (response.isSuccessful) {
-                checkpointDao.markSynced(checkpoint.bookId, checkpoint.serverId, checkpoint.userId)
+                markSyncedIfCurrent(checkpoint)
                 true
             } else {
                 false

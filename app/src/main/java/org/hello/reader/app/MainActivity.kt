@@ -17,6 +17,7 @@ import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.hello.reader.core.util.HardwareKeyDispatcher
+import org.hello.reader.ui.components.SystemBarIconsHost
 import org.hello.reader.ui.theme.HelloTheme
 
 class MainActivity : ComponentActivity() {
@@ -29,28 +30,30 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val container = (application as HelloApplication).container
         if (savedInstanceState == null) {
-            pendingOpenBookId.value = intent?.getStringExtra(EXTRA_OPEN_BOOK_ID)
+            pendingOpenBookId.value = ExternalBookRequest.sanitize(intent?.getStringExtra(EXTRA_OPEN_BOOK_ID))
         }
 
         setContent {
             val settings by container.readerPreferencesRepository.settings.collectAsStateWithLifecycle(initialValue = org.hello.reader.core.model.ReaderSettings())
             val openBookId by pendingOpenBookId.collectAsStateWithLifecycle()
             HelloTheme(readerSettings = settings, useReaderTheme = settings.appUsesReaderTheme) {
-                Surface(Modifier.fillMaxSize()) {
-                    val startState by mainViewModel.startState.collectAsStateWithLifecycle()
-                    when (startState) {
-                        MainViewModel.StartState.Loading -> Box(Modifier.fillMaxSize()) {
-                            CircularProgressIndicator(Modifier.align(Alignment.Center))
+                SystemBarIconsHost {
+                    Surface(Modifier.fillMaxSize()) {
+                        val startState by mainViewModel.startState.collectAsStateWithLifecycle()
+                        when (startState) {
+                            MainViewModel.StartState.Loading -> Box(Modifier.fillMaxSize()) {
+                                CircularProgressIndicator(Modifier.align(Alignment.Center))
+                            }
+                            MainViewModel.StartState.Ready -> HelloNavHost(
+                                vault = container.vault,
+                                authExpired = container.authExpired,
+                                initialBookId = openBookId,
+                                onBookOpened = {
+                                    pendingOpenBookId.value = null
+                                    intent?.removeExtra(EXTRA_OPEN_BOOK_ID)
+                                },
+                            )
                         }
-                        MainViewModel.StartState.Ready -> HelloNavHost(
-                            vault = container.vault,
-                            authExpired = container.authExpired,
-                            initialBookId = openBookId,
-                            onBookOpened = {
-                                pendingOpenBookId.value = null
-                                intent?.removeExtra(EXTRA_OPEN_BOOK_ID)
-                            },
-                        )
                     }
                 }
             }
@@ -60,7 +63,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        intent.getStringExtra(EXTRA_OPEN_BOOK_ID)?.let { bookId ->
+        ExternalBookRequest.sanitize(intent.getStringExtra(EXTRA_OPEN_BOOK_ID))?.let { bookId ->
             pendingOpenBookId.value = bookId
         }
     }

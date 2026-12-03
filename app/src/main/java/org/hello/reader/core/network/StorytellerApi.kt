@@ -22,7 +22,11 @@ import retrofit2.http.POST
 import retrofit2.http.PUT
 import retrofit2.http.Path
 import retrofit2.http.Streaming
+import retrofit2.http.Tag
 import retrofit2.http.Url
+
+/** Keeps a position request bound to the account that owns the checkpoint. */
+data class PositionSyncScope(val serverId: String, val userId: String)
 
 /**
  * Storyteller REST contract. Paths are relative; [ServerAuthInterceptor]
@@ -101,11 +105,13 @@ interface StorytellerApi {
     @POST("api/sync")
     suspend fun pushSyncCheckpoint(
         @Body checkpoint: SyncCheckpointDto,
+        @Tag scope: PositionSyncScope,
     ): Response<SyncResponseDto>
 
     @GET("api/sync/{bookId}")
     suspend fun pullSyncCheckpoint(
         @Path("bookId") bookId: String,
+        @Tag scope: PositionSyncScope,
     ): Response<SyncCheckpointDto>
 
     /**
@@ -114,12 +120,14 @@ interface StorytellerApi {
     @GET("api/v2/books/{bookId}/positions")
     suspend fun getBookPosition(
         @Path("bookId") bookId: String,
+        @Tag scope: PositionSyncScope,
     ): Response<ResponseBody>
 
     @POST("api/v2/books/{bookId}/positions")
     suspend fun postBookPosition(
         @Path("bookId") bookId: String,
         @Body body: StorytellerPositionPayloadDto,
+        @Tag scope: PositionSyncScope,
     ): Response<ResponseBody>
 
     /**

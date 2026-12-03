@@ -23,9 +23,17 @@ class TogglePlayPauseAction : ActionCallback {
     ) {
         val app = context.applicationContext as? HelloApplication ?: return
         val playbackSession = app.container.playbackSession
-        if (playbackSession.hasActivePlayback()) {
-            playbackSession.togglePlayPause()
-        } else {
+        // Glance runs action callbacks off the main thread; Media3's MediaController
+        // must only be called on the application (main) thread.
+        val toggled = withContext(Dispatchers.Main) {
+            if (playbackSession.hasActivePlayback()) {
+                playbackSession.togglePlayPause()
+                true
+            } else {
+                false
+            }
+        }
+        if (!toggled) {
             startContinueReadingPlayback(context, app)
         }
         ContinueReadingWidgetUpdater.updateImmediately(context)

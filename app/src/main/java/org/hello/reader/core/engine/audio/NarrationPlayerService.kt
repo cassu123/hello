@@ -43,6 +43,7 @@ import org.hello.reader.app.MainActivity
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
+import org.hello.reader.core.util.CoverUriPolicy
 import org.hello.reader.core.model.SyncCheckpoint
 
 /**
@@ -64,16 +65,20 @@ class NarrationPlayerService : MediaLibraryService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     private val customLayoutButtons by lazy {
-        val rewindButton = CommandButton.Builder()
+        // SLOT_OVERFLOW keeps prev/next in the notification's back/forward slots (as with the
+        // old custom layout); the icon constants let Auto/system UI pick a native icon.
+        val rewindButton = CommandButton.Builder(CommandButton.ICON_SKIP_BACK_30)
+            .setSlots(CommandButton.SLOT_OVERFLOW)
             .setDisplayName(getString(R.string.rewind_30s))
-            .setIconResId(R.drawable.ic_replay_30)
+            .setCustomIconResId(R.drawable.ic_replay_30)
             .setSessionCommand(COMMAND_REWIND_30)
             .setEnabled(true)
             .build()
 
-        val forwardButton = CommandButton.Builder()
+        val forwardButton = CommandButton.Builder(CommandButton.ICON_SKIP_FORWARD_30)
+            .setSlots(CommandButton.SLOT_OVERFLOW)
             .setDisplayName(getString(R.string.forward_30s))
-            .setIconResId(R.drawable.ic_forward_30)
+            .setCustomIconResId(R.drawable.ic_forward_30)
             .setSessionCommand(COMMAND_FORWARD_30)
             .setEnabled(true)
             .build()
@@ -81,12 +86,23 @@ class NarrationPlayerService : MediaLibraryService() {
         listOf(rewindButton, forwardButton)
     }
 
+    private fun isTrusted(session: MediaSession, controller: MediaSession.ControllerInfo): Boolean =
+        MediaControllerTrust.isTrusted(
+            ownPackage = packageName,
+            controllerPackage = controller.packageName,
+            isMediaNotification = session.isMediaNotificationController(controller),
+            isAutomotive = session.isAutomotiveController(controller),
+            isAutoCompanion = session.isAutoCompanionController(controller),
+            isSystemTrusted = controller.isTrusted,
+        )
+
     private val callback = object : MediaLibrarySession.Callback {
         override fun onGetLibraryRoot(
             session: MediaLibrarySession,
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!isTrusted(session, browser)) return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
             return Futures.immediateFuture(
                 LibraryResult.ofItem(MediaLibraryTreeBuilder.buildRootItem(this@NarrationPlayerService), params),
             )
@@ -97,6 +113,7 @@ class NarrationPlayerService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             mediaId: String,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            if (!isTrusted(session, browser)) return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
             if (mediaId == MediaLibraryTreeBuilder.ROOT_ID) {
                 return Futures.immediateFuture(
                     LibraryResult.ofItem(MediaLibraryTreeBuilder.buildRootItem(this@NarrationPlayerService), null),
@@ -143,14 +160,18 @@ class NarrationPlayerService : MediaLibraryService() {
                 null
             }
 
-            val safeCoverUri = if (coverUri != null && coverUri.scheme == "content") {
+            val safeCoverUri = if (coverUri != null && coverUri.scheme == "content" &&
+                CoverUriPolicy.isAllowed(coverUri, this@NarrationPlayerService)
+            ) {
                 MediaLibraryTreeBuilder.grantCoverUriPermission(this@NarrationPlayerService, coverUri, MediaLibraryTreeBuilder.ANDROID_AUTO_PACKAGE)
                 val granted = runCatching {
                     grantUriPermission(packageName, coverUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }.isSuccess
                 if (granted) coverUri else null
-            } else {
+            } else if (coverUri != null && CoverUriPolicy.isAllowed(coverUri, this@NarrationPlayerService)) {
                 coverUri
+            } else {
+                null
             }
 
             return MediaLibraryTreeBuilder.buildBookItem(book, safeCoverUri)
@@ -173,6 +194,7 @@ class NarrationPlayerService : MediaLibraryService() {
             pageSize: Int,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<ImmutableList<MediaItem>>> {
+            if (!isTrusted(session, browser)) return Futures.immediateFuture(LibraryResult.ofError(SessionError.ERROR_PERMISSION_DENIED))
             val future = SettableFuture.create<LibraryResult<ImmutableList<MediaItem>>>()
             serviceScope.launch {
                 try {
@@ -227,7 +249,9 @@ class NarrationPlayerService : MediaLibraryService() {
             session: MediaSession,
             controller: MediaSession.ControllerInfo,
         ): MediaSession.ConnectionResult {
-            val sessionCommands = buildSessionCommands()
+            // SU3/SU6: full library + cover access only for trusted controllers; any other app
+            // gets transport controls only (play/pause/seek/skip), no browsing.
+            val sessionCommands = if (isTrusted(session, controller)) buildSessionCommands() else buildUntrustedSessionCommands()
 
             val playerCommands = MediaSession.ConnectionResult.DEFAULT_PLAYER_COMMANDS.buildUpon()
                 .add(Player.COMMAND_SEEK_TO_PREVIOUS)
@@ -236,10 +260,10 @@ class NarrationPlayerService : MediaLibraryService() {
                 .add(Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM)
                 .build()
 
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                 .setAvailableSessionCommands(sessionCommands)
                 .setAvailablePlayerCommands(playerCommands)
-                .setCustomLayout(customLayoutButtons)
+                .setMediaButtonPreferences(customLayoutButtons)
                 .build()
         }
 
@@ -527,6 +551,15 @@ class NarrationPlayerService : MediaLibraryService() {
         val COMMAND_FORWARD_30 = SessionCommand(ACTION_FORWARD_30, android.os.Bundle.EMPTY)
         val COMMAND_PREV_CHAPTER = SessionCommand(ACTION_PREV_CHAPTER, android.os.Bundle.EMPTY)
         val COMMAND_NEXT_CHAPTER = SessionCommand(ACTION_NEXT_CHAPTER, android.os.Bundle.EMPTY)
+
+        /** Untrusted controllers: transport + our skip buttons, no library browsing commands. */
+        fun buildUntrustedSessionCommands(): SessionCommands =
+            MediaSession.ConnectionResult.DEFAULT_SESSION_COMMANDS.buildUpon()
+                .add(COMMAND_REWIND_30)
+                .add(COMMAND_FORWARD_30)
+                .add(COMMAND_PREV_CHAPTER)
+                .add(COMMAND_NEXT_CHAPTER)
+                .build()
 
         fun buildSessionCommands(): SessionCommands =
             MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS.buildUpon()

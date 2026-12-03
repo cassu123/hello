@@ -27,6 +27,7 @@ object HardwareKeyDispatcher {
     var isOverlayOpen: Boolean = false
     var isChromeVisible: Boolean = false
     var isPagedMode: Boolean = true
+    var isRtl: Boolean = false
 
     private val _pageTurnEvents = MutableSharedFlow<Int>(extraBufferCapacity = 8)
     val pageTurnEvents: SharedFlow<Int> = _pageTurnEvents.asSharedFlow()
@@ -75,16 +76,22 @@ object HardwareKeyDispatcher {
         return when (keyCode) {
             KEYCODE_VOLUME_DOWN,
             KEYCODE_PAGE_DOWN,
-            KEYCODE_DPAD_RIGHT,
             KEYCODE_DPAD_DOWN -> {
                 _pageTurnEvents.tryEmit(1)
                 true
             }
             KEYCODE_VOLUME_UP,
             KEYCODE_PAGE_UP,
-            KEYCODE_DPAD_LEFT,
             KEYCODE_DPAD_UP -> {
                 _pageTurnEvents.tryEmit(-1)
+                true
+            }
+            KEYCODE_DPAD_RIGHT -> {
+                _pageTurnEvents.tryEmit(if (isRtl) -1 else 1)
+                true
+            }
+            KEYCODE_DPAD_LEFT -> {
+                _pageTurnEvents.tryEmit(if (isRtl) 1 else -1)
                 true
             }
             else -> false

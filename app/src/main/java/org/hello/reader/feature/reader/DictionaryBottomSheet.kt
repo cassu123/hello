@@ -20,7 +20,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -40,6 +39,7 @@ import org.hello.reader.core.network.DictionaryEntry
 import java.io.IOException
 import androidx.compose.ui.res.stringResource
 import org.hello.reader.R
+import org.hello.reader.ui.components.HelloBottomSheet
 
 private const val TAG = "DictionaryBottomSheet"
 
@@ -50,7 +50,7 @@ fun DictionaryBottomSheet(
     onRetry: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+    HelloBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()

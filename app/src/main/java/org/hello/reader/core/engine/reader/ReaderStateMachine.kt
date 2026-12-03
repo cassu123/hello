@@ -75,6 +75,9 @@ class ReaderStateMachine(
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     private val _state = MutableStateFlow<ReaderMode>(ReaderMode.Idle)
+    /** The narration standing in for an element that has none (a picture, front matter). Without it those would mean 0:00. */
+    var narrationFallback: (elementId: String) -> SmilParNode? = { null }
+
     val state: StateFlow<ReaderMode> = _state.asStateFlow()
 
     private var pausedAtMs: Long? = null
@@ -105,7 +108,8 @@ class ReaderStateMachine(
         val sentenceId = checkpoint?.activeSentenceId
         val posMs = when {
             rawPosMs > 0L -> rawPosMs
-            sentenceId != null -> smilSyncEngine.lookupTimeRange(sentenceId, cfi)?.clipBeginMs ?: 0L
+            sentenceId != null -> narrationFor(sentenceId, cfi)?.clipBeginMs
+                ?: ((checkpoint.progressPercent / 100f) * totalMs).toLong()
             checkpoint?.progressPercent != null && totalMs > 0L -> ((checkpoint.progressPercent / 100f) * totalMs).toLong()
             else -> 0L
         }
@@ -166,11 +170,11 @@ class ReaderStateMachine(
         val current = _state.value as? ReaderMode.ReadingOnly ?: return
         if (current.book.mediaType != BookMediaType.READALOUD) return
 
-        val node = current.activeSentenceId?.let { smilSyncEngine.lookupTimeRange(it) }
-        val targetPositionMs = node?.clipBeginMs ?: 0L
+        val node = current.activeSentenceId?.let { narrationFor(it) }
         val totalMs = (current.book.durationSeconds * 1_000L).takeIf { it > 0L }
             ?: smilSyncEngine.maxClipEndMs()
             ?: 0L
+        val targetPositionMs = node?.clipBeginMs ?: positionFromPercent(current.progressPercent, totalMs)
         val highlight = smilSyncEngine.onPlaybackPositionChanged(targetPositionMs, node?.audioSrc)
 
         _state.value = ReaderMode.ReadaloudSynced(
@@ -345,6 +349,11 @@ class ReaderStateMachine(
         }
     }
 
+    private fun narrationFor(elementId: String, textHref: String? = null): SmilParNode? =
+        smilSyncEngine.lookupTimeRange(elementId, textHref) ?: narrationFallback(elementId)
+
+    private fun positionFromPercent(percent: Float, totalMs: Long): Long = ((percent / 100f) * totalMs).toLong()
+
     fun toSyncCheckpoint(serverId: String, userId: String): SyncCheckpoint? {
         return when (val current = _state.value) {
             is ReaderMode.ReadaloudSynced -> {
@@ -380,11 +389,16 @@ class ReaderStateMachine(
             )
             is ReaderMode.ReadingOnly -> {
                 val sentenceId = current.activeSentenceId
-                val smilNode = sentenceId?.let { smilSyncEngine.lookupTimeRange(it, current.readingCfi) }
-                val resolvedAudioMs = smilNode?.clipBeginMs ?: 0L
+                val smilNode = sentenceId?.let { narrationFor(it, current.readingCfi) }
                 val totalMs = (current.book.durationSeconds * 1_000L).takeIf { it > 0L }
-            ?: smilSyncEngine.maxClipEndMs()
-            ?: 0L
+                    ?: smilSyncEngine.maxClipEndMs()
+                    ?: 0L
+                val resolvedAudioMs = smilNode?.clipBeginMs
+                    ?: if (sentenceId != null && current.book.mediaType == BookMediaType.READALOUD) {
+                        positionFromPercent(current.progressPercent, totalMs)
+                    } else {
+                        0L
+                    }
                 val resolvedProgress = if (current.progressPercent > 0f) {
                     current.progressPercent
                 } else if (totalMs > 0L && resolvedAudioMs > 0L) {

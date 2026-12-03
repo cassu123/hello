@@ -1,5 +1,14 @@
 package org.hello.reader.feature.onboarding.url
 
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import org.hello.reader.ui.components.SensitiveScreen
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -152,7 +161,53 @@ fun ServerUrlScreen(
                     keyboardActions = KeyboardActions(onGo = { proceed() }),
                 )
                 ServerStatusRow(state.status, onRetry = viewModel::retry)
+                (state.status as? ServerStatus.NeedsConsent)?.let { needs ->
+                    InsecureHttpConsentCard(onAccept = { viewModel.setInsecureConsent(needs.baseUrl, true) })
+                }
             }
+        }
+    }
+}
+
+/** SU8: warning + required checkbox before Hello talks to a public plain-http server. */
+@Composable
+private fun InsecureHttpConsentCard(onAccept: () -> Unit) {
+    // Consent controls ignore taps while another app draws over us (tapjacking guard).
+    SensitiveScreen(blockScreenshots = false)
+    var checked by rememberSaveable { mutableStateOf(false) }
+    Card(
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(Spacing.M), verticalArrangement = Arrangement.spacedBy(Spacing.S)) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(Spacing.XS)) {
+                Icon(Icons.Outlined.WarningAmber, null, tint = MaterialTheme.colorScheme.onErrorContainer)
+                Text(
+                    stringResource(R.string.insecure_http_title),
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                )
+            }
+            Text(
+                stringResource(R.string.insecure_http_warning),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onErrorContainer,
+            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .toggleable(value = checked, role = Role.Checkbox, onValueChange = { checked = it }),
+            ) {
+                Checkbox(checked = checked, onCheckedChange = null)
+                Text(
+                    stringResource(R.string.insecure_http_ack),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(start = Spacing.XS),
+                )
+            }
+            Button(onClick = onAccept, enabled = checked) { Text(stringResource(R.string.action_continue_anyway)) }
         }
     }
 }
@@ -170,6 +225,7 @@ private fun ServerStatusRow(status: ServerStatus, onRetry: () -> Unit) {
         ) {
             when (current) {
                 ServerStatus.Idle -> Unit
+                is ServerStatus.NeedsConsent -> Unit
                 is ServerStatus.InvalidInput -> {
                     Icon(Icons.Outlined.ErrorOutline, null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp))
                     Text(stringResource(current.reason.messageRes()), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.error)

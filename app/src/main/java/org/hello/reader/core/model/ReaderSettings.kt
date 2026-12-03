@@ -16,8 +16,21 @@ enum class ReadingLayoutMode(val displayName: String) {
 enum class ReaderFontFamily(val displayName: String) {
     ATKINSON_HYPERLEGIBLE("Atkinson Hyperlegible"),
     LITERATA("Literata"),
-    BOOKERLY("Bookerly"),
+    /** Kept under its old name for saved settings. Bookerly can't be bundled, so this is the platform serif. */
+    BOOKERLY("System Serif"),
     OPEN_DYSLEXIC("OpenDyslexic"),
+    GOOGLE_SANS_FLEX("Google Sans Flex"),
+    INTER("Inter"),
+    FIGTREE("Figtree"),
+    NUNITO("Nunito"),
+    QUICKSAND("Quicksand"),
+    LEXEND("Lexend"),
+    LORA("Lora"),
+    SOURCE_SERIF("Source Serif 4"),
+    EB_GARAMOND("EB Garamond"),
+    CRIMSON_PRO("Crimson Pro"),
+    NEWSREADER("Newsreader"),
+    BITTER("Bitter"),
     CUSTOM("Custom Sideloaded Font"),
 }
 
@@ -41,6 +54,44 @@ enum class TwoPageViewMode(val displayName: String) {
     AUTO("Auto"),
     OFF("Off"),
     ON("On"),
+}
+
+/** Contrast and color tuning profile for images and comic panels on E-Ink screens. */
+@Serializable
+enum class EInkImageFilterMode(val displayName: String) {
+    AUTO("Auto"),
+    VIVID_COLOR("Vivid"),
+    CRISP_INK("Crisp"),
+    ORIGINAL("Original"),
+}
+
+/** Reading mode for comic books and full-page illustrated EPUB/CBZ/PDF pages. */
+@Serializable
+enum class ComicReadingMode(val displayName: String) {
+    PAGE("Full Page"),
+    GUIDED_PANELS("Guided Panels"),
+}
+
+/** What the bottom of the reader shows. A tap moves to the next one, in this order. */
+@Serializable
+enum class ReaderProgressDisplay {
+    PAGE,
+    CHAPTER_PERCENT,
+    BOOK_PERCENT,
+    CHAPTER_TIME,
+    BOOK_TIME,
+    NOTHING,
+}
+
+/**
+ * Remembered reading or listening presentation mode for a book, so reopening or
+ * resuming returns to whichever experience the user was last using.
+ */
+@Serializable
+enum class PreferredReaderMode {
+    READING,
+    READ_ALONG,
+    LISTENING,
 }
 
 @Serializable
@@ -106,6 +157,16 @@ val DefaultReadingProfiles = listOf(
         marginHorizontalDp = 20,
         layoutMode = ReadingLayoutMode.CONTINUOUS_SCROLL,
     ),
+    ReadingProfile(
+        id = "preset_eink",
+        name = "E-Ink Crisp",
+        fontFamily = ReaderFontFamily.LITERATA,
+        fontScalePercent = 105,
+        boldWeight = 1,
+        lineHeightMultiplier = 1.5f,
+        marginHorizontalDp = 20,
+        layoutMode = ReadingLayoutMode.PAGED,
+    ),
 )
 
 @Serializable
@@ -168,12 +229,16 @@ data class ReaderSettings(
     val skipForwardSeconds: Int = 30,
     val volumeButtonsTurnPages: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
     val eInkOptimized: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
+    val pageTurnAnimationBeforeEInk: PageTurnAnimation? = null,
     val keepPlayingAfterAppClose: Boolean = false,
     val keepScreenOn: Boolean = false,
     val alwaysShowBackToReadingPosition: Boolean = false,
     val brightnessFollowSystem: Boolean = true,
     val brightnessPercent: Int = 100,
+    val progressDisplay: ReaderProgressDisplay = ReaderProgressDisplay.PAGE,
     val fullRefreshIntervalPages: Int = if (org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk) 10 else 0,
+    val eInkImageFilterMode: EInkImageFilterMode = EInkImageFilterMode.AUTO,
+    val comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
 ) {
     val effectiveBackgroundHex: String
         get() = if (themePreset == ReaderThemePreset.CUSTOM) customBackgroundHex else themePreset.backgroundHex
@@ -196,11 +261,7 @@ data class ReaderSettings(
             customBackgroundHex != "#FFFFFF" || customForegroundHex != "#111111"
 
     fun withDayNightResolved(isSystemInDark: Boolean): ReaderSettings {
-        val shouldUseDark = when (darkModePreference) {
-            DarkModePreference.LIGHT -> false
-            DarkModePreference.DARK -> true
-            DarkModePreference.DEVICE -> isSystemInDark
-        }
+        val shouldUseDark = isShowingDark(isSystemInDark)
         val targetName = if (shouldUseDark) selectedDarkTheme else selectedLightTheme
         val preset = if (targetName.equals("CUSTOM", ignoreCase = true)) {
             ReaderThemePreset.CUSTOM
@@ -213,11 +274,7 @@ data class ReaderSettings(
 
     fun withPresetSelected(preset: ReaderThemePreset, isSystemInDark: Boolean = false): ReaderSettings {
         val targetIsNight = if (preset == ReaderThemePreset.CUSTOM) customIsNight else preset.isNight
-        val currentlyInDark = when (darkModePreference) {
-            DarkModePreference.LIGHT -> false
-            DarkModePreference.DARK -> true
-            DarkModePreference.DEVICE -> isSystemInDark
-        }
+        val currentlyInDark = isShowingDark(isSystemInDark)
         val newPreference = if (targetIsNight != currentlyInDark) {
             if (targetIsNight) DarkModePreference.DARK else DarkModePreference.LIGHT
         } else {
@@ -238,6 +295,47 @@ data class ReaderSettings(
         }
     }
 
+    fun isShowingDark(isSystemInDark: Boolean): Boolean = when (darkModePreference) {
+        DarkModePreference.LIGHT -> false
+        DarkModePreference.DARK -> true
+        DarkModePreference.DEVICE -> isSystemInDark
+    }
+
+    fun withDarkMode(mode: DarkModePreference, isSystemInDark: Boolean): ReaderSettings =
+        copy(darkModePreference = mode).withDayNightResolved(isSystemInDark)
+
+    /** Sets the day or night theme. Unlike [withPresetSelected], this never changes the dark mode preference. */
+    fun withThemeSlot(preset: ReaderThemePreset, night: Boolean, isSystemInDark: Boolean): ReaderSettings {
+        val updated = if (night) copy(selectedDarkTheme = preset.name) else copy(selectedLightTheme = preset.name)
+        return updated.withDayNightResolved(isSystemInDark)
+    }
+
+    /** Opens the custom theme, seeding a new one from the theme on screen so the page doesn't flash white. */
+    fun withCustomThemeStarted(isSystemInDark: Boolean): ReaderSettings {
+        val shown = withDayNightResolved(isSystemInDark)
+        val seeded = if (shown.hasCustomTheme) {
+            shown
+        } else {
+            shown.copy(
+                customIsNight = shown.isNightTheme,
+                customBackgroundHex = shown.effectiveBackgroundHex,
+                customForegroundHex = shown.effectiveForegroundHex,
+                customHighlightHex = shown.effectiveHighlightHex,
+            )
+        }
+        return seeded.withPresetSelected(ReaderThemePreset.CUSTOM, isSystemInDark)
+    }
+
+    /** Moves the custom theme between day and night, handing the slot it leaves back to that side's default. */
+    fun withCustomNight(isNight: Boolean, isSystemInDark: Boolean): ReaderSettings {
+        val custom = ReaderThemePreset.CUSTOM.name
+        return copy(
+            customIsNight = isNight,
+            selectedLightTheme = if (isNight && selectedLightTheme == custom) ReaderThemePreset.PAPER.name else selectedLightTheme,
+            selectedDarkTheme = if (!isNight && selectedDarkTheme == custom) ReaderThemePreset.NIGHT.name else selectedDarkTheme,
+        ).withPresetSelected(ReaderThemePreset.CUSTOM, isSystemInDark)
+    }
+
     fun removeCustomReadingProfile(profileId: String): ReaderSettings = copy(
         readingProfiles = readingProfiles.filterNot { it.id == profileId },
         activeProfileId = if (activeProfileId == profileId) null else activeProfileId,
@@ -253,6 +351,44 @@ data class ReaderSettings(
         marginHorizontalDp = profile.marginHorizontalDp,
         layoutMode = profile.layoutMode,
         textJustified = profile.textJustified,
+    )
+
+    /**
+     * Toggles E-Ink optimization mode. Turning E-Ink mode ON automatically enables ghosting
+     * full-refresh (`5` pages on Color E-Ink, `10` on monochrome E-Ink) when previously `0`,
+     * and switches [pageTurnAnimation] to [PageTurnAnimation.NONE] for instant page cuts.
+     */
+    fun withEInkOptimized(
+        enabled: Boolean,
+        isColorEInk: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceColorEInk,
+    ): ReaderSettings = if (enabled) {
+        copy(
+            eInkOptimized = true,
+            pageTurnAnimationBeforeEInk = if (!eInkOptimized) pageTurnAnimation else (pageTurnAnimationBeforeEInk ?: pageTurnAnimation),
+            pageTurnAnimation = PageTurnAnimation.NONE,
+            fullRefreshIntervalPages = if (fullRefreshIntervalPages <= 0) {
+                if (isColorEInk) 5 else 10
+            } else {
+                fullRefreshIntervalPages
+            },
+        )
+    } else {
+        copy(
+            eInkOptimized = false,
+            pageTurnAnimation = pageTurnAnimationBeforeEInk
+                ?: if (pageTurnAnimation == PageTurnAnimation.NONE) PageTurnAnimation.CURL else pageTurnAnimation,
+            pageTurnAnimationBeforeEInk = null,
+        )
+    }
+    fun withComicReadingMode(mode: ComicReadingMode): ReaderSettings =
+        copy(comicReadingMode = mode)
+
+    fun toggleComicReadingMode(): ReaderSettings = copy(
+        comicReadingMode = if (comicReadingMode == ComicReadingMode.GUIDED_PANELS) {
+            ComicReadingMode.PAGE
+        } else {
+            ComicReadingMode.GUIDED_PANELS
+        },
     )
 }
 

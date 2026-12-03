@@ -20,7 +20,9 @@ import org.hello.reader.core.engine.reader.ReaderMode
 import org.hello.reader.core.engine.reader.ReaderStateMachine
 import org.hello.reader.core.engine.reader.SyncedPlaybackState
 import org.hello.reader.core.engine.smil.AudioTrackItem
+import org.hello.reader.core.engine.smil.BookChapter
 import org.hello.reader.core.engine.smil.BookChapters
+import org.hello.reader.core.engine.smil.NarrationAnchors
 import org.hello.reader.core.engine.smil.ChapterParagraph
 import org.hello.reader.core.engine.smil.EpubOverlayExtractor
 import org.hello.reader.core.engine.smil.SmilParNode
@@ -31,6 +33,7 @@ import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
 import org.hello.reader.core.model.HighlightColor
 import org.hello.reader.core.model.LocalLibrary
+import org.hello.reader.core.model.PreferredReaderMode
 import org.hello.reader.core.model.ReadingStatusItem
 import org.hello.reader.core.model.SyncCheckpoint
 import org.hello.reader.core.model.isLocal
@@ -44,6 +47,7 @@ import org.hello.reader.core.util.ReaderPerfTracker
 import org.hello.reader.feature.library.DownloadScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -67,6 +71,8 @@ import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.combine
 
 data class ReaderScrollTarget(
     val elementId: String,
@@ -82,6 +88,31 @@ data class ReaderSentenceItem(
     val isChapterStart: Boolean = false,
     val chapterTitle: String? = null,
     val rawHtmlId: String? = null,
+    val imagePath: String? = null,
+    val imageWidth: Int? = null,
+    val imageHeight: Int? = null,
+    val isFullPageImage: Boolean = false,
+    val imageAlt: String? = null,
+    val footnoteText: String? = null,
+    val footnoteLabel: String? = null,
+    /** Other ids highlights, bookmarks and positions for this paragraph may have been saved under. */
+    val aliases: List<String> = emptyList(),
+    /** What 1.6 showed here, by saved id, where the text has changed since. */
+    val savedTexts: Map<String, String> = emptyMap(),
+    /** The [aliases] that were footnotes, now opened by this paragraph's note button. */
+    val noteIds: List<String> = emptyList(),
+) {
+    val hasImage: Boolean get() = !imagePath.isNullOrBlank()
+    val hasContent: Boolean get() = text.isNotBlank() || hasImage
+
+    /** A picture with no words may take the whole page; with words, they have to be shown too. */
+    val fillsPage: Boolean get() = isFullPageImage && hasImage && text.isBlank()
+}
+
+/** UI state for an open EPUB 3 footnote / endnote bottom sheet. */
+data class FootnoteUiState(
+    val label: String,
+    val text: String,
 )
 
 sealed interface DictionaryUiState {
@@ -118,6 +149,11 @@ class ReaderViewModel(
     private val downloadScheduler: DownloadScheduler? = null,
     private val cacheDir: File? = null,
     private val resolveArtwork: (suspend (bookId: String, coverUrl: String?, timeoutMs: Long) -> Uri?)? = null,
+    private val resolveLocalArtwork: ((bookId: String, coverUrl: String?) -> Uri?)? = null,
+    /** Explicit Read/Listen choice on route entry; null resolves from the book's remembered mode. */
+    private val initialAudioOnlyView: Boolean? = null,
+    /** Monotonic, for timing page turns. */
+    nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : ViewModel() {
 
     /**
@@ -145,10 +181,33 @@ class ReaderViewModel(
     private val _sentences = MutableStateFlow<List<ReaderSentenceItem>>(emptyList())
     val sentences: StateFlow<List<ReaderSentenceItem>> = _sentences.asStateFlow()
 
+    private val _pageProgressionDirection = MutableStateFlow("ltr")
+    val pageProgressionDirection: StateFlow<String> = _pageProgressionDirection.asStateFlow()
+
+    private val _isFixedLayoutOrComic = MutableStateFlow(false)
+    val isFixedLayoutOrComic: StateFlow<Boolean> = _isFixedLayoutOrComic.asStateFlow()
+
     private val _chapters = MutableStateFlow(BookChapters.EMPTY)
 
     /** Table of contents, with narration timing when the book's audio lines up with it. */
     val chapters: StateFlow<BookChapters> = _chapters.asStateFlow()
+
+    /** Word counts behind the reader's percent and time-left line. */
+    internal val textIndex: StateFlow<TextPositionIndex?> = combine(_sentences, _chapters) { sentences, chapters ->
+        if (sentences.isEmpty()) null else TextPositionIndex(sentences, chapters)
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Silent reading speed for the time-left estimates, learned as the user reads. */
+    val readingWordsPerMinute: StateFlow<Float> = preferencesRepository.readingWordsPerMinute
+        .map { saved ->
+            (saved ?: ReadingSpeedTracker.DEFAULT_WPM).coerceIn(ReadingSpeedTracker.MIN_WPM, ReadingSpeedTracker.MAX_WPM)
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), ReadingSpeedTracker.DEFAULT_WPM)
+
+    private val speedTracker = ReadingSpeedTracker(nowMs)
+
+    /** Call when reading is interrupted or resumes, so the break isn't counted as reading time. */
+    fun restartReadingClock() = speedTracker.restartClock()
 
     private val _readingAnchor = MutableStateFlow<String?>(null)
 
@@ -193,12 +252,17 @@ class ReaderViewModel(
         .map { it != null }
         .stateIn(viewModelScope, SharingStarted.Eagerly, false)
 
-    val activeConflict: StateFlow<SyncConflict?> = bookRepository.pendingConflicts
-        .map { list -> list.firstOrNull { it.bookId == bookId } }
+    val activeConflict: StateFlow<SyncConflict?> = bookRepository.observePositionConflict(bookId)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
 
+    private val _shouldOpenAudioOnlyView = MutableStateFlow(initialAudioOnlyView == true)
+    val shouldOpenAudioOnlyView: StateFlow<Boolean> = _shouldOpenAudioOnlyView.asStateFlow()
+
     /** Highlights and bookmarks for this book, for painting the text and the annotations sheet. */
-    val annotations: StateFlow<List<BookAnnotation>> = annotationRepository.observeAnnotations(bookId)
+    val annotations: StateFlow<List<BookAnnotation>> = combine(
+        annotationRepository.observeAnnotations(bookId),
+        _sentences.map { if (it.isEmpty()) null else AnnotationAnchors(it) },
+    ) { saved, anchors -> if (anchors == null) saved else saved.map(anchors::place) }
         .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     private val _selection = MutableStateFlow<ReaderSelection?>(null)
@@ -207,6 +271,20 @@ class ReaderViewModel(
     private val _dictionary = MutableStateFlow<DictionaryUiState?>(null)
     val dictionary: StateFlow<DictionaryUiState?> = _dictionary.asStateFlow()
     private var lookupJob: Job? = null
+
+    private val _activeFootnote = MutableStateFlow<FootnoteUiState?>(null)
+    val activeFootnote: StateFlow<FootnoteUiState?> = _activeFootnote.asStateFlow()
+
+    /** Opens the EPUB 3 footnote / endnote popover for [sentence] when attached. */
+    fun showFootnote(sentence: ReaderSentenceItem) {
+        val text = sentence.footnoteText?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        _activeFootnote.value = FootnoteUiState(label = sentence.footnoteLabel?.trim().orEmpty(), text = text)
+    }
+
+    /** Closes any open footnote popover. */
+    fun dismissFootnote() {
+        _activeFootnote.value = null
+    }
 
     private val _scrollRequests = MutableSharedFlow<ReaderScrollTarget>(extraBufferCapacity = 1)
 
@@ -251,18 +329,47 @@ class ReaderViewModel(
     /** True once content is loaded and the position has been reconciled with the server. */
     val sessionLoaded: StateFlow<Boolean> = _sessionLoaded.asStateFlow()
 
-    private val _sessionError = MutableStateFlow<String?>(null)
+    private val _sessionError = MutableStateFlow<org.hello.reader.core.error.AppError?>(null)
 
     /** Surfaces a human-readable error when the book session cannot be loaded. */
-    val sessionError: StateFlow<String?> = _sessionError.asStateFlow()
+    val sessionError: StateFlow<org.hello.reader.core.error.AppError?> = _sessionError.asStateFlow()
 
     private var playbackTickerJob: Job? = null
     private var sessionJob: Job? = null
     private var readingSaveJob: Job? = null
     private var periodicSyncJob: Job? = null
     private var loadedSmilNodes: List<SmilParNode> = emptyList()
+    private var narrationAnchors = NarrationAnchors(emptyList(), emptyList())
     private var loadedAudioTracks: List<AudioTrackItem> = emptyList()
+    private var loadedAudioFile: File? = null
+    private var loadedArtworkUriString: String? = null
+    private var loadedContent: LoadedBookContent? = null
+    private var currentPreferredMode: PreferredReaderMode? = null
+    private var interactionGeneration: Long = 0L
+    private var hasDirtyUserPosition: Boolean = false
+    private var hasUserMovedSinceRestore: Boolean = false
+    private var lastRestoredElementId: String? = null
+    private var lastSavedFingerprint: CheckpointFingerprint? = null
+    private var wasStoppedInBackground: Boolean = false
     private var hasPromotedToReadingThisSession = false
+
+    private data class CheckpointFingerprint(
+        val bookId: String,
+        val readingCfi: String?,
+        val activeSentenceId: String?,
+        val audioPositionMs: Long,
+        val chapterIndex: Int,
+        val progressPercent: Float,
+    )
+
+    private fun SyncCheckpoint.fingerprint() = CheckpointFingerprint(
+        bookId = bookId,
+        readingCfi = readingCfi,
+        activeSentenceId = activeSentenceId,
+        audioPositionMs = audioPositionMs,
+        chapterIndex = chapterIndex,
+        progressPercent = progressPercent,
+    )
 
     init {
         openBookSession()
@@ -320,16 +427,18 @@ class ReaderViewModel(
     }
 
     fun downloadBook(format: BookMediaType? = null) {
-        viewModelScope.launch {
+        // Run on persistenceScope so tapping Download and immediately leaving the screen
+        // never cancels the coroutine before WorkManager receives the download request.
+        persistenceScope.launch {
             val books = bookRepository.observeLibrary().first()
             val book = books.firstOrNull { it.id == bookId } ?: return@launch
-            bookRepository.markDownloadQueued(book)
+            bookRepository.markDownloadQueued(book, format)
             downloadScheduler?.enqueue(book, format)
         }
     }
 
     fun cancelDownload() {
-        viewModelScope.launch {
+        persistenceScope.launch {
             val books = bookRepository.observeLibrary().first()
             val book = books.firstOrNull { it.id == bookId } ?: return@launch
             downloadScheduler?.cancel(book)
@@ -347,7 +456,7 @@ class ReaderViewModel(
                 val books = bookRepository.observeLibrary().first()
                 val book = books.firstOrNull { it.id == bookId }
                 if (book == null) {
-                    _sessionError.value = "Book not found in library"
+                    _sessionError.value = org.hello.reader.core.error.AppError.Content.BookNotFound
                     _sessionLoaded.value = true
                     return@launch
                 }
@@ -389,8 +498,10 @@ class ReaderViewModel(
                         ?: currentBook.localAudioPath?.takeIf { !it.endsWith(".epub", ignoreCase = true) }
                 }
 
-                // Unzipping copies every narration track out of the EPUB; keep it off the main thread.
-                val content = withContext(Dispatchers.IO) { BookContentLoader.loadBookContent(currentBook, resolvedEpubPath, resolvedAudioPath, cacheDir) }
+                // Unzipping copies every narration track out of the EPUB; keep it off the main thread and interruptible on cancel.
+                val content = kotlinx.coroutines.runInterruptible(Dispatchers.IO) {
+                    BookContentLoader.loadBookContent(currentBook, resolvedEpubPath, resolvedAudioPath, cacheDir)
+                }
                 if (content == null) {
                     val hasLocal = !resolvedEpubPath.isNullOrBlank() || !resolvedAudioPath.isNullOrBlank()
                     if (currentBook.downloadStatus != DownloadStatus.DOWNLOADED || !hasLocal) {
@@ -398,68 +509,87 @@ class ReaderViewModel(
                         _sessionLoaded.value = true
                         return@launch
                     } else {
-                        _sessionError.value = "Unable to read book content"
+                        _sessionError.value = org.hello.reader.core.error.AppError.Content.Unreadable
                         _sessionLoaded.value = true
                         return@launch
                     }
                 }
+                loadedContent = content
                 loadedSmilNodes = content.smilNodes
                 loadedAudioTracks = content.audioTracks
+                loadedAudioFile = content.audioFile
+                narrationAnchors = NarrationAnchors(content.sentences.map { it.elementId to it.textHref }, content.smilNodes)
+                stateMachine.narrationFallback = { narrationAnchors.nodeFor(it) }
                 _sentences.value = content.sentences
+                _pageProgressionDirection.value = content.pageProgressionDirection
+                _isFixedLayoutOrComic.value = content.isFixedLayoutOrComic
                 cachedSearchSentencesSource = null
                 cachedSearchSentences = emptyList()
                 _chapters.value = if (content.sentences.isNotEmpty()) {
                     BookChapters.build(
                         paragraphs = content.sentences.map {
-                            ChapterParagraph(it.elementId, it.textHref, it.text, it.clipBeginMs, it.clipEndMs)
+                            ChapterParagraph(
+                                elementId = it.elementId,
+                                textHref = it.textHref,
+                                text = it.text,
+                                clipBeginMs = it.clipBeginMs,
+                                clipEndMs = it.clipEndMs,
+                                isChapterStart = it.isChapterStart,
+                                chapterTitle = it.chapterTitle,
+                            )
                         },
                         tocTitles = content.tocTitles,
                         timed = (content.audioFile != null || content.audioTracks.isNotEmpty()) && currentBook.mediaType != BookMediaType.EBOOK_ONLY,
                     )
                 } else if (content.audioTracks.isNotEmpty()) {
-                    BookChapters.buildFromTracks(content.audioTracks)
+                    BookChapters.buildFromTracks(content.audioTracks, currentBook.title)
                 } else {
                     BookChapters.EMPTY
                 }
 
                 val savedSettings = preferencesRepository.settings.first()
                 preferredSpeed = ReaderStateMachine.snapSpeed(savedSettings.playbackSpeed)
-                val resolvedLocal = resolveCheckpoint(localCheckpoint, content)
-                val resolvedCoverUri = resolveArtwork?.invoke(currentBook.id, currentBook.coverUrl, INITIAL_ARTWORK_TIMEOUT_MS)
-                val artworkUriString = resolvedCoverUri?.toString()
+                val savedMode = preferencesRepository.getBookMode(currentBook.id, currentBook.serverId, currentBook.userId)
+                val resolvedMode = resolveEffectivePreferredMode(currentBook, savedMode, initialAudioOnlyView)
+                currentPreferredMode = resolvedMode
+                _shouldOpenAudioOnlyView.value = resolvedMode == PreferredReaderMode.LISTENING
+                if (initialAudioOnlyView != null && currentBook.mediaType == BookMediaType.READALOUD) {
+                    // Finish saving the explicit choice before the route marks it as handled.
+                    persistPreferredMode(currentBook, resolvedMode).join()
+                }
 
-                if (content.audioTracks.isNotEmpty() && live == null) {
-                    audioController.prepareTracks(
-                        tracks = content.audioTracks,
-                        title = currentBook.title,
-                        artist = currentBook.authors.joinToString().ifBlank { null },
-                        artworkUri = artworkUriString,
+                val resolvedLocal = resolveCheckpoint(localCheckpoint, content)
+                val resolvedCoverUri = withContext(Dispatchers.IO) {
+                    resolveLocalArtwork?.invoke(currentBook.id, currentBook.coverUrl)
+                }
+                val artworkUriString = resolvedCoverUri?.toString()
+                loadedArtworkUriString = artworkUriString
+
+                if (live == null) {
+                    prepareAudioIfAvailable(
+                        book = currentBook,
                         initialPositionMs = resolvedLocal?.audioPositionMs ?: 0L,
                         playbackSpeed = savedSettings.playbackSpeed,
-                        bookId = currentBook.id,
                     )
-                    playback.markLoaded(owner, bookId)
-                } else if (content.audioFile != null && live == null) {
-                    audioController.prepareFile(
-                        audioFile = content.audioFile,
-                        title = currentBook.title,
-                        artist = currentBook.authors.joinToString().ifBlank { null },
-                        artworkUri = artworkUriString,
-                        initialPositionMs = resolvedLocal?.audioPositionMs ?: 0L,
-                        playbackSpeed = savedSettings.playbackSpeed,
-                        bookId = currentBook.id,
-                    )
-                    playback.markLoaded(owner, bookId)
                 }
 
                 stateMachine.openBook(
                     book = currentBook,
                     checkpoint = resolvedLocal,
                     smilNodes = content.smilNodes,
-                    preferAudioOnOpen = currentBook.mediaType != BookMediaType.EBOOK_ONLY,
+                    preferAudioOnOpen = currentBook.mediaType != BookMediaType.EBOOK_ONLY &&
+                        (resolvedMode != PreferredReaderMode.READING || live?.isPlaying == true),
                 )
                 stateMachine.setPlaybackSpeed(savedSettings.playbackSpeed)
                 _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+                lastRestoredElementId = resolvedLocal?.activeSentenceId ?: _readingAnchor.value
+                lastSavedFingerprint = if (currentBook.isLocal && resolvedLocal == null) {
+                    null
+                } else {
+                    currentCheckpoint()?.fingerprint()
+                }
+                hasDirtyUserPosition = false
+                hasUserMovedSinceRestore = false
 
                 // After openBook: the retry's same-book check reads the state machine.
                 if (resolvedCoverUri == null && !currentBook.coverUrl.isNullOrBlank() && resolveArtwork != null) {
@@ -480,7 +610,13 @@ class ReaderViewModel(
                 if (live != null) {
                     // The audio is the freshest position there is; skip the server sync's override.
                     stateMachine.onAudioPositionChanged(live.positionMs)
-                    if (live.isPlaying) {
+                    if (resolvedMode == PreferredReaderMode.READING && live.isPlaying) {
+                        audioController.pause()
+                        stateMachine.disableSynchronizedNarration()
+                        _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+                        lastRestoredElementId = _readingAnchor.value
+                        persistCurrentCheckpoint()
+                    } else if (live.isPlaying) {
                         stateMachine.onPlay()
                         startPlaybackTicker()
                         promoteToReadingIfNeeded()
@@ -490,41 +626,23 @@ class ReaderViewModel(
                     return@launch
                 }
 
+                val genBeforeSync = interactionGeneration
                 val synced = bookRepository.syncBookPosition(bookId).getOrNull()
-                val resolvedSynced = resolveCheckpoint(synced, content)
-                if (resolvedSynced != null && resolvedSynced != resolvedLocal) {
-                    stateMachine.openBook(
-                        book = currentBook,
-                        checkpoint = resolvedSynced,
-                        smilNodes = content.smilNodes,
-                        preferAudioOnOpen = currentBook.mediaType != BookMediaType.EBOOK_ONLY,
-                    )
-                    // Not savedSettings: the user may have changed speed while the sync was in flight.
-                    stateMachine.setPlaybackSpeed(preferredSpeed)
-                    val syncedAudioMs = when (val mode = stateMachine.state.value) {
-                        is ReaderMode.ReadaloudSynced -> mode.audioPositionMs
-                        is ReaderMode.ListeningOnly -> mode.audioPositionMs
-                        else -> resolvedSynced.audioPositionMs
-                    }
-                    audioController.seekTo(syncedAudioMs)
-                    _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-                    if (currentBook.mediaType == BookMediaType.AUDIO_ONLY) {
-                        _resumedAudioNotice.value = ResumedAudioNotice(
-                            chapterTitle = resolvedSynced.chapterTitle,
-                            chapterIndex = resolvedSynced.chapterIndex,
-                            positionMs = resolvedSynced.audioPositionMs,
-                        )
-                    } else {
-                        _resumedElementId.value = resolvedSynced.activeSentenceId
-                            ?: (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-                            ?: resolvedSynced.readingCfi
-                    }
+                val resolvedSynced = resolveCheckpoint(synced?.takeIf { it.belongsTo(currentBook) }, content)
+                val conflictPending = bookRepository.observePositionConflict(bookId).first() != null
+                if (!conflictPending && interactionGeneration == genBeforeSync && resolvedSynced != null && resolvedSynced != resolvedLocal) {
+                    applySyncedCheckpoint(currentBook, resolvedSynced)
+                    lastSavedFingerprint = currentCheckpoint()?.fingerprint()
+                    hasDirtyUserPosition = false
+                    hasUserMovedSinceRestore = false
                 }
                 startPeriodicSync()
                 _sessionLoaded.value = true
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                _sessionError.value = e.message ?: "Failed to open book"
+                org.hello.reader.core.util.AppLog.w("ReaderViewModel", "Opening book failed", e)
+                _sessionError.value = org.hello.reader.core.error.ErrorMapper.fromBookThrowable(e)
+                    ?: org.hello.reader.core.error.AppError.Content.OpenFailed
                 _sessionLoaded.value = true
             }
         }
@@ -539,6 +657,7 @@ class ReaderViewModel(
     }
 
     fun togglePlayPause() {
+        interactionGeneration++
         when (val mode = stateMachine.state.value) {
             is ReaderMode.ReadaloudSynced -> {
                 if (mode.playbackState == SyncedPlaybackState.PLAYING) pause() else play()
@@ -548,7 +667,12 @@ class ReaderViewModel(
             }
             is ReaderMode.ReadingOnly -> {
                 if (mode.book.mediaType == BookMediaType.READALOUD) {
+                    hasDirtyUserPosition = true
                     stateMachine.enableSynchronizedNarration()
+                    persistPreferredMode(
+                        mode.book,
+                        if (_shouldOpenAudioOnlyView.value) PreferredReaderMode.LISTENING else PreferredReaderMode.READ_ALONG,
+                    )
                     val posMs = (stateMachine.state.value as? ReaderMode.ReadaloudSynced)?.audioPositionMs ?: 0L
                     audioController.seekTo(posMs)
                     audioController.play()
@@ -561,6 +685,8 @@ class ReaderViewModel(
     }
 
     fun play() {
+        interactionGeneration++
+        hasDirtyUserPosition = true
         // NarrationPlayerService applies smart rewind when playback resumes, so the player is not
         // seeked here as well (that rewound twice); the ticker picks up the rewound position.
         stateMachine.onPlay()
@@ -570,18 +696,51 @@ class ReaderViewModel(
     }
 
     fun pause() {
+        interactionGeneration++
         playbackTickerJob?.cancel()
         playbackTickerJob = null
+        syncLiveAudioPositionToStateMachine()
         audioController.pause()
         stateMachine.onPause()
-        persistCurrentCheckpoint()
+        if (hasDirtyUserPosition) {
+            persistCurrentCheckpoint()
+        }
+    }
+
+    fun setAudioOnlyView(enabled: Boolean) {
+        interactionGeneration++
+        _shouldOpenAudioOnlyView.value = enabled
+        val book = currentBook() ?: return
+        if (book.mediaType != BookMediaType.READALOUD) return
+        val narrationMode = stateMachine.state.value
+        // A paused player can return to text-only reading without leaving the page tied to the audio bookmark.
+        if (!enabled && narrationMode is ReaderMode.ReadaloudSynced &&
+            narrationMode.playbackState == SyncedPlaybackState.PAUSED
+        ) {
+            stateMachine.disableSynchronizedNarration()
+            _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+            lastRestoredElementId = _readingAnchor.value
+            hasUserMovedSinceRestore = false
+        }
+        val mode = when {
+            enabled -> PreferredReaderMode.LISTENING
+            stateMachine.state.value is ReaderMode.ReadingOnly -> PreferredReaderMode.READING
+            else -> PreferredReaderMode.READ_ALONG
+        }
+        persistPreferredMode(book, mode)
     }
 
     fun toggleSynchronizedNarration() {
-        when (stateMachine.state.value) {
+        interactionGeneration++
+        when (val mode = stateMachine.state.value) {
             is ReaderMode.ReadingOnly -> {
+                hasDirtyUserPosition = true
                 stateMachine.enableSynchronizedNarration()
                 stateMachine.setPlaybackSpeed(preferredSpeed)
+                persistPreferredMode(
+                    mode.book,
+                    if (_shouldOpenAudioOnlyView.value) PreferredReaderMode.LISTENING else PreferredReaderMode.READ_ALONG,
+                )
                 val posMs = (stateMachine.state.value as? ReaderMode.ReadaloudSynced)?.audioPositionMs ?: 0L
                 audioController.seekTo(posMs)
                 audioController.play()
@@ -589,10 +748,14 @@ class ReaderViewModel(
                 promoteToReadingIfNeeded()
             }
             is ReaderMode.ReadaloudSynced -> {
+                hasDirtyUserPosition = true
                 playbackTickerJob?.cancel()
                 playbackTickerJob = null
+                syncLiveAudioPositionToStateMachine()
                 audioController.pause()
                 stateMachine.disableSynchronizedNarration()
+                _shouldOpenAudioOnlyView.value = false
+                persistPreferredMode(mode.book, PreferredReaderMode.READING)
                 _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
                 persistCurrentCheckpoint()
             }
@@ -601,9 +764,17 @@ class ReaderViewModel(
     }
 
     fun onSentenceTapped(sentence: ReaderSentenceItem) {
+        interactionGeneration++
         setFollowingNarration(true)
         val node = stateMachine.onSentenceTapped(sentence.elementId, sentence.textHref)
         if (node != null) {
+            hasDirtyUserPosition = true
+            currentBook()?.takeIf { it.mediaType == BookMediaType.READALOUD }?.let { book ->
+                persistPreferredMode(
+                    book,
+                    if (_shouldOpenAudioOnlyView.value) PreferredReaderMode.LISTENING else PreferredReaderMode.READ_ALONG,
+                )
+            }
             stateMachine.setPlaybackSpeed(preferredSpeed)
             audioController.seekTo(node.clipBeginMs)
             audioController.play()
@@ -613,6 +784,8 @@ class ReaderViewModel(
     }
 
     fun seekToMs(positionMs: Long) {
+        interactionGeneration++
+        hasDirtyUserPosition = true
         val clamped = positionMs.coerceAtLeast(0L)
         audioController.seekTo(clamped)
         stateMachine.onAudioPositionChanged(clamped)
@@ -631,6 +804,8 @@ class ReaderViewModel(
             is ReaderMode.ListeningOnly -> mode.totalDurationMs
             else -> Long.MAX_VALUE
         }
+        interactionGeneration++
+        hasDirtyUserPosition = true
         val target = (currentMs + deltaMs).coerceIn(0L, totalMs.coerceAtLeast(0L))
         audioController.seekTo(target)
         stateMachine.onAudioPositionChanged(target)
@@ -674,13 +849,18 @@ class ReaderViewModel(
     /** Narration seeks to the chapter (staying paused if paused); silent reading scrolls to it. */
     fun goToChapter(index: Int) {
         val chapter = _chapters.value[index] ?: return
-        val start = chapter.startMs ?: _sentences.value.firstOrNull { it.elementId == chapter.firstElementId }?.clipBeginMs
+        val start = narrationStartOf(chapter)
         setFollowingNarration(true)
         when (stateMachine.state.value) {
             is ReaderMode.ReadaloudSynced, is ReaderMode.ListeningOnly -> {
-                if (start != null) seekToMs(start)
+                if (start != null) {
+                    seekToMs(start)
+                } else {
+                    // Nothing is narrated here: turn the page, and leave the audio where it is.
+                    setFollowingNarration(false)
+                }
                 // Turn to the chapter even when the reader had paged away and narration isn't being followed.
-                _scrollRequests.tryEmit(ReaderScrollTarget(chapter.firstElementId, pauseAutoFollow = false))
+                _scrollRequests.tryEmit(ReaderScrollTarget(chapter.firstElementId, pauseAutoFollow = start == null))
             }
             is ReaderMode.ReadingOnly -> _scrollRequests.tryEmit(ReaderScrollTarget(chapter.firstElementId, pauseAutoFollow = false))
             else -> Unit
@@ -694,27 +874,62 @@ class ReaderViewModel(
         val position = audioPositionMs()
         val start = chapter.startMs
         val restart = position != null && start != null && position - start > RESTART_CHAPTER_THRESHOLD_MS
-        goToChapter(if (restart || index == 0) index else index - 1)
+        val previous = (index - 1 downTo 0).firstOrNull(::canStepTo)
+        goToChapter(if (restart || previous == null) index else previous)
     }
 
     fun nextChapter() {
         val index = currentChapterIndex() ?: return
-        if (index < _chapters.value.size - 1) goToChapter(index + 1)
+        (index + 1 until _chapters.value.size).firstOrNull(::canStepTo)?.let(::goToChapter)
     }
 
+    /** While listening, previous and next step over chapters with nothing to hear. */
+    private fun canStepTo(index: Int): Boolean {
+        val mode = stateMachine.state.value
+        if (mode !is ReaderMode.ReadaloudSynced && mode !is ReaderMode.ListeningOnly) return true
+        return _chapters.value[index]?.let(::narrationStartOf) != null
+    }
+
+    /** Where [chapter]'s narration starts, or null if none of it is narrated. */
+    private fun narrationStartOf(chapter: BookChapter): Long? = chapter.startMs
+        ?: _sentences.value.firstOrNull {
+            narrationAnchors.isNarrated(it.elementId) && _chapters.value.indexOfElement(it.elementId) == chapter.index
+        }?.clipBeginMs
+
     /** First paragraph on screen while reading; saved (debounced) as the reading position. */
+    private fun learnReadingSpeed(elementId: String) {
+        val mode = stateMachine.state.value
+        if (mode is ReaderMode.ReadaloudSynced && mode.playbackState == SyncedPlaybackState.PLAYING) {
+            speedTracker.restartClock() // Narration is turning the pages.
+            return
+        }
+        val index = textIndex.value ?: return
+        val paragraph = index.paragraphOf(elementId) ?: return
+        val learned = speedTracker.onMoved(index, paragraph, readingWordsPerMinute.value) ?: return
+        viewModelScope.launch { preferencesRepository.saveReadingWordsPerMinute(learned) }
+    }
+
     fun onVisibleElementChanged(elementId: String?) {
         if (elementId == null) return
+        learnReadingSpeed(elementId)
         if (stateMachine.state.value !is ReaderMode.ReadingOnly) return
+        if (!_sessionLoaded.value) return
+        if (!hasUserMovedSinceRestore && elementId == lastRestoredElementId) return
+        hasUserMovedSinceRestore = true
         val items = _sentences.value
         val index = items.indexOfFirst { it.elementId == elementId }
         if (index < 0) return
         val percent = if (items.size <= 1) 0f else index * 100f / (items.size - 1)
+        val prev = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
         stateMachine.onReadingPositionChanged(elementId, percent)
-        readingSaveJob?.cancel()
-        readingSaveJob = viewModelScope.launch {
-            delay(READING_SAVE_DEBOUNCE_MS)
-            persistCurrentCheckpoint()
+        if (elementId != prev || hasDirtyUserPosition) {
+            interactionGeneration++
+            hasDirtyUserPosition = true
+            readingSaveJob?.cancel()
+            readingSaveJob = viewModelScope.launch {
+                delay(READING_SAVE_DEBOUNCE_MS)
+                persistCurrentCheckpoint()
+            }
         }
     }
 
@@ -775,37 +990,59 @@ class ReaderViewModel(
     }
 
     fun resolveConflict(useRemote: Boolean) {
+        val choiceGeneration = ++interactionGeneration
         viewModelScope.launch {
-            val resolved = bookRepository.resolveConflict(bookId, useRemote) ?: return@launch
-            val currentBook = when (val mode = stateMachine.state.value) {
-                is ReaderMode.ReadaloudSynced -> mode.book
-                is ReaderMode.ReadingOnly -> mode.book
-                is ReaderMode.ListeningOnly -> mode.book
-                else -> return@launch
-            }
-            stateMachine.openBook(
-                book = currentBook,
-                checkpoint = resolved,
-                smilNodes = loadedSmilNodes,
-                preferAudioOnOpen = currentBook.mediaType != BookMediaType.EBOOK_ONLY,
-            )
-            stateMachine.setPlaybackSpeed(preferredSpeed)
-            audioController.seekTo(resolved.audioPositionMs)
-            _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+            val book = currentBook() ?: return@launch
+            val active = vault.activeProfile.value ?: return@launch
+            if (book.serverId != active.id || book.userId != active.userId) return@launch
+            val stored = bookRepository.resolveConflict(bookId, useRemote)?.takeIf { it.belongsTo(book) } ?: return@launch
+            if (!useRemote || interactionGeneration != choiceGeneration) return@launch
+            val resolved = loadedContent?.let { resolveCheckpoint(stored, it) }
+                ?: stored.activeSentenceId
+                    ?.let { AnnotationAnchors(_sentences.value).currentId(it) }
+                    ?.let { stored.copy(activeSentenceId = it) }
+                ?: stored
+            applySyncedCheckpoint(book, resolved)
+            lastSavedFingerprint = currentCheckpoint()?.fingerprint()
+            hasDirtyUserPosition = false
+            hasUserMovedSinceRestore = false
+        }
+    }
 
-            if (useRemote) {
-                if (currentBook.mediaType == BookMediaType.AUDIO_ONLY) {
-                    _resumedAudioNotice.value = ResumedAudioNotice(
-                        chapterTitle = resolved.chapterTitle,
-                        chapterIndex = resolved.chapterIndex,
-                        positionMs = resolved.audioPositionMs,
-                    )
-                } else {
-                    _resumedElementId.value = resolved.activeSentenceId
-                        ?: (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-                        ?: resolved.readingCfi
-                }
-            }
+    private fun applySyncedCheckpoint(book: Book, checkpoint: SyncCheckpoint) {
+        val wasPlaying = isCurrentlyPlaying()
+        stateMachine.openBook(
+            book = book,
+            checkpoint = checkpoint,
+            smilNodes = loadedSmilNodes,
+            preferAudioOnOpen = book.mediaType != BookMediaType.EBOOK_ONLY &&
+                currentPreferredMode != PreferredReaderMode.READING,
+        )
+        // Not savedSettings: the user may have changed speed while the sync was in flight.
+        stateMachine.setPlaybackSpeed(preferredSpeed)
+        val syncedAudioMs = when (val mode = stateMachine.state.value) {
+            is ReaderMode.ReadaloudSynced -> mode.audioPositionMs
+            is ReaderMode.ListeningOnly -> mode.audioPositionMs
+            else -> checkpoint.audioPositionMs
+        }
+        audioController.seekTo(syncedAudioMs)
+        if (wasPlaying) {
+            stateMachine.onPlay()
+            startPlaybackTicker()
+        }
+        _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+        lastRestoredElementId = _readingAnchor.value ?: checkpoint.activeSentenceId
+
+        if (book.mediaType == BookMediaType.AUDIO_ONLY) {
+            _resumedAudioNotice.value = ResumedAudioNotice(
+                chapterTitle = checkpoint.chapterTitle,
+                chapterIndex = checkpoint.chapterIndex,
+                positionMs = checkpoint.audioPositionMs,
+            )
+        } else {
+            _resumedElementId.value = checkpoint.activeSentenceId
+                ?: _readingAnchor.value
+                ?: checkpoint.readingCfi
         }
     }
 
@@ -828,6 +1065,9 @@ class ReaderViewModel(
                         promoteToReadingIfNeeded()
                         val advance = (tickMs * mode.playbackSpeed).toLong()
                         val next = hardwarePosMs ?: (mode.audioPositionMs + advance).coerceAtMost(mode.totalDurationMs)
+                        if (next != mode.audioPositionMs) {
+                            hasDirtyUserPosition = true
+                        }
                         stateMachine.onAudioPositionChanged(next)
                         val currentActiveId = (stateMachine.state.value as? ReaderMode.ReadaloudSynced)?.highlight?.elementId
                         if (_resumedElementId.value != null && currentActiveId != null && currentActiveId != _resumedElementId.value) {
@@ -843,6 +1083,9 @@ class ReaderViewModel(
                         promoteToReadingIfNeeded()
                         val advance = (tickMs * mode.playbackSpeed).toLong()
                         val next = hardwarePosMs ?: (mode.audioPositionMs + advance).coerceAtMost(mode.totalDurationMs)
+                        if (next != mode.audioPositionMs) {
+                            hasDirtyUserPosition = true
+                        }
                         stateMachine.onAudioPositionChanged(next)
                         if (_resumedAudioNotice.value != null) {
                             clearResumeHighlight()
@@ -879,9 +1122,143 @@ class ReaderViewModel(
         }
     }
 
-    private fun persistCurrentCheckpoint() {
-        val checkpoint = currentCheckpoint() ?: return
+    fun onLifecyclePause() {
+        readingSaveJob?.cancel()
+        readingSaveJob = null
+        syncLiveAudioPositionToStateMachine()
+        if (hasDirtyUserPosition) {
+            persistCurrentCheckpoint()
+        }
+    }
+
+    fun onLifecycleStop() {
+        wasStoppedInBackground = true
+        onLifecyclePause()
+    }
+
+    fun onLifecycleResume() {
+        restartReadingClock()
+        val book = currentBook()
+        if (book != null && !audioController.hasLoadedMedia &&
+            (loadedAudioTracks.isNotEmpty() || loadedAudioFile != null)
+        ) {
+            prepareAudioIfAvailable(
+                book = book,
+                initialPositionMs = audioPositionMs() ?: 0L,
+                playbackSpeed = preferredSpeed,
+            )
+        }
+        if (wasStoppedInBackground) {
+            wasStoppedInBackground = false
+            syncOnForegroundResume()
+        }
+    }
+
+    private fun syncOnForegroundResume() {
         viewModelScope.launch {
+            sessionJob?.join()
+            val book = currentBook() ?: return@launch
+            if (book.isLocal || isCurrentlyPlaying()) return@launch
+            val genBeforeSync = interactionGeneration
+            val beforeCheckpoint = currentCheckpoint()
+            val synced = bookRepository.syncBookPosition(bookId).getOrNull()
+                ?.takeIf { it.belongsTo(book) } ?: return@launch
+            val conflictPending = bookRepository.observePositionConflict(bookId).first() != null
+            if (conflictPending || isCurrentlyPlaying() || interactionGeneration != genBeforeSync) return@launch
+            val resolvedSynced = loadedContent?.let { resolveCheckpoint(synced, it) } ?: synced
+            if (beforeCheckpoint == null || resolvedSynced.fingerprint() != beforeCheckpoint.fingerprint()) {
+                applySyncedCheckpoint(book, resolvedSynced)
+                lastSavedFingerprint = currentCheckpoint()?.fingerprint()
+                hasDirtyUserPosition = false
+                hasUserMovedSinceRestore = false
+            }
+        }
+    }
+
+    private fun isCurrentlyPlaying(): Boolean = when (val mode = stateMachine.state.value) {
+        is ReaderMode.ReadaloudSynced -> mode.playbackState == SyncedPlaybackState.PLAYING
+        is ReaderMode.ListeningOnly -> mode.isPlaying
+        else -> false
+    }
+
+    private fun syncLiveAudioPositionToStateMachine() {
+        val mode = stateMachine.state.value
+        if ((mode is ReaderMode.ReadaloudSynced || mode is ReaderMode.ListeningOnly) && audioController.hasLoadedMedia) {
+            val currentPos = audioPositionMs() ?: 0L
+            audioController.currentPositionMs()?.let { liveMs ->
+                if (liveMs != currentPos) {
+                    hasDirtyUserPosition = true
+                    stateMachine.onAudioPositionChanged(liveMs)
+                }
+            }
+        }
+    }
+
+    private fun prepareAudioIfAvailable(
+        book: Book,
+        initialPositionMs: Long,
+        playbackSpeed: Float,
+    ) {
+        if (loadedAudioTracks.isNotEmpty()) {
+            audioController.prepareTracks(
+                tracks = loadedAudioTracks,
+                title = book.title,
+                artist = book.authors.joinToString().ifBlank { null },
+                artworkUri = loadedArtworkUriString,
+                initialPositionMs = initialPositionMs,
+                playbackSpeed = playbackSpeed,
+                bookId = book.id,
+            )
+            playback.markLoaded(owner, bookId)
+        } else if (loadedAudioFile != null) {
+            audioController.prepareFile(
+                audioFile = loadedAudioFile!!,
+                title = book.title,
+                artist = book.authors.joinToString().ifBlank { null },
+                artworkUri = loadedArtworkUriString,
+                initialPositionMs = initialPositionMs,
+                playbackSpeed = playbackSpeed,
+                bookId = book.id,
+            )
+            playback.markLoaded(owner, bookId)
+        }
+    }
+
+    private fun resolveEffectivePreferredMode(
+        book: Book,
+        savedMode: PreferredReaderMode?,
+        explicitAudioOnlyView: Boolean?,
+    ): PreferredReaderMode = when (book.mediaType) {
+        BookMediaType.AUDIO_ONLY -> PreferredReaderMode.LISTENING
+        BookMediaType.EBOOK_ONLY -> PreferredReaderMode.READING
+        BookMediaType.READALOUD -> when (explicitAudioOnlyView) {
+            true -> PreferredReaderMode.LISTENING
+            false -> PreferredReaderMode.READING
+            null -> savedMode ?: PreferredReaderMode.READ_ALONG
+        }
+    }
+
+    private fun persistPreferredMode(book: Book, mode: PreferredReaderMode): Job {
+        currentPreferredMode = mode
+        val serverId = if (book.isLocal) LocalLibrary.SERVER_ID else book.serverId
+        val userId = if (book.isLocal) LocalLibrary.USER_ID else book.userId
+        return persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            preferencesRepository.setBookMode(book.id, serverId, userId, mode)
+        }
+    }
+
+    private fun persistCurrentCheckpoint() {
+        syncLiveAudioPositionToStateMachine()
+        currentCheckpoint()?.let(::persistCheckpoint)
+    }
+
+    private fun persistCheckpoint(checkpoint: SyncCheckpoint) {
+        val fingerprint = checkpoint.fingerprint()
+        hasDirtyUserPosition = false
+        if (fingerprint == lastSavedFingerprint) return
+        lastSavedFingerprint = fingerprint
+        // Register writes in the order they were captured before handing off to the application scope.
+        persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             bookRepository.saveCheckpoint(checkpoint)
         }
     }
@@ -891,7 +1268,9 @@ class ReaderViewModel(
         periodicSyncJob = viewModelScope.launch {
             while (isActive) {
                 delay(PERIODIC_SYNC_INTERVAL_MS)
-                persistCurrentCheckpoint()
+                if (hasDirtyUserPosition) {
+                    persistCurrentCheckpoint()
+                }
             }
         }
     }
@@ -905,8 +1284,7 @@ class ReaderViewModel(
         val base = if (book.isLocal) {
             stateMachine.toSyncCheckpoint(LocalLibrary.SERVER_ID, LocalLibrary.USER_ID)
         } else {
-            val profile = vault.activeProfile.value ?: return null
-            stateMachine.toSyncCheckpoint(profile.id, profile.userId)
+            stateMachine.toSyncCheckpoint(book.serverId, book.userId)
         } ?: return null
 
         return when (stateMachine.state.value) {
@@ -945,6 +1323,9 @@ class ReaderViewModel(
         }
     }
 
+    private fun SyncCheckpoint.belongsTo(book: Book): Boolean =
+        bookId == book.id && serverId == book.serverId && userId == book.userId
+
     private fun resolveCheckpoint(checkpoint: SyncCheckpoint?, content: LoadedBookContent): SyncCheckpoint? {
         if (checkpoint == null) return null
         val resolvedAudioMs: Long = BookContentLoader.resolveCheckpointAudioPosition(checkpoint, content)
@@ -959,8 +1340,12 @@ class ReaderViewModel(
 
                 byHrefAndRaw?.elementId
                     ?: content.sentences.firstOrNull {
+                        it.textHref == checkpoint.readingCfi && checkpoint.activeSentenceId in it.aliases
+                    }?.elementId
+                    ?: content.sentences.firstOrNull {
                         (it.rawHtmlId != null && it.rawHtmlId == checkpoint.activeSentenceId) || it.elementId == checkpoint.activeSentenceId
                     }?.elementId
+                    ?: content.sentences.firstOrNull { checkpoint.activeSentenceId in it.aliases }?.elementId
                     ?: checkpoint.activeSentenceId
             }
             else -> null
@@ -1116,16 +1501,23 @@ class ReaderViewModel(
     override fun onCleared() {
         periodicSyncJob?.cancel()
         periodicSyncJob = null
+        readingSaveJob?.cancel()
+        readingSaveJob = null
+        syncLiveAudioPositionToStateMachine()
         // viewModelScope is already cancelled here; capture now and write on the outliving scope.
         val checkpoint = currentCheckpoint()
-        if (checkpoint != null) {
-            persistenceScope.launch { bookRepository.saveCheckpoint(checkpoint) }
+        if (checkpoint != null &&
+            (hasDirtyUserPosition || (checkpoint.serverId == LocalLibrary.SERVER_ID && lastSavedFingerprint == null))
+        ) {
+            persistCheckpoint(checkpoint)
         }
-        // Narration that is still playing carries on in the background (mini player).
+        // A text-only session has its own anchor. An idle audio controller cannot supply its position.
         val book = currentBook()
+        val canHandOffAudio = stateMachine.state.value is ReaderMode.ReadaloudSynced ||
+            stateMachine.state.value is ReaderMode.ListeningOnly
         playback.detach(
             owner,
-            if (book != null && checkpoint != null) {
+            if (canHandOffAudio && book != null && checkpoint != null) {
                 BackgroundHandoff(book, checkpoint, loadedSmilNodes, _chapters.value, preferredSpeed)
             } else {
                 null
@@ -1135,7 +1527,6 @@ class ReaderViewModel(
     }
 
     companion object {
-        const val INITIAL_ARTWORK_TIMEOUT_MS = 2_000L
         const val LATE_ARTWORK_TIMEOUT_MS = 30_000L
 
         /** "Previous chapter" restarts the current one when more than this far into it. */
@@ -1143,7 +1534,7 @@ class ReaderViewModel(
         private const val READING_SAVE_DEBOUNCE_MS = 2_000L
         private const val PERIODIC_SYNC_INTERVAL_MS = 30_000L
 
-        fun factory(bookId: String): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
+        fun factory(bookId: String, initialAudioOnlyView: Boolean? = null): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
             @Suppress("UNCHECKED_CAST")
             override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T {
                 val app = checkNotNull(extras[ViewModelProvider.AndroidViewModelFactory.APPLICATION_KEY]) as HelloApplication
@@ -1162,6 +1553,10 @@ class ReaderViewModel(
                     resolveArtwork = { bId, coverUrl, timeoutMs ->
                         org.hello.reader.core.engine.audio.MediaLibraryTreeBuilder.resolvePlaybackArtworkUri(app, bId, coverUrl, timeoutMs)
                     },
+                    resolveLocalArtwork = { bId, coverUrl ->
+                        org.hello.reader.core.engine.audio.MediaLibraryTreeBuilder.resolveLocalPlaybackArtworkUri(app, bId, coverUrl)
+                    },
+                    initialAudioOnlyView = initialAudioOnlyView,
                 ) as T
             }
         }

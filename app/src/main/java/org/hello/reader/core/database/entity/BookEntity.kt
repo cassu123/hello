@@ -7,6 +7,10 @@ import org.hello.reader.core.database.converter.DatabaseConverters
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
+import org.hello.reader.core.model.LocalLibrary
+
+/** Saved by 1.7.0 in the author field of local comics and PDFs. */
+private val NOT_AUTHORS = setOf("Comic Archive", "PDF Document")
 
 @Entity(
     tableName = "books",
@@ -44,6 +48,8 @@ data class BookEntity(
     @ColumnInfo(name = "reading_status_label") val readingStatusLabel: String? = null,
     @ColumnInfo(name = "status_uuid") val statusUuid: String? = null,
     @ColumnInfo(name = "rating") val rating: Float? = null,
+    /** E5: the local rating hasn't reached the server yet (retried on refresh; never overwritten by it). */
+    @ColumnInfo(name = "rating_dirty", defaultValue = "0") val ratingDirty: Boolean = false,
     @ColumnInfo(name = "publication_date") val publicationDate: String? = null,
     @ColumnInfo(name = "language") val language: String? = null,
     @ColumnInfo(name = "publisher") val publisher: String? = null,
@@ -55,7 +61,9 @@ data class BookEntity(
         serverId = serverId,
         userId = userId,
         title = title,
-        authors = converters.toStringList(authors),
+        authors = converters.toStringList(authors).let { saved ->
+            if (serverId == LocalLibrary.SERVER_ID && saved.singleOrNull() in NOT_AUTHORS) emptyList() else saved
+        },
         narrators = converters.toStringList(narrators),
         coverUrl = coverUrl,
         description = description,

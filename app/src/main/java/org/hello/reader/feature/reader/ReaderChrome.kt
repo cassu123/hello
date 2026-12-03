@@ -30,15 +30,20 @@ import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material.icons.outlined.Album
+import androidx.compose.material.icons.outlined.ChevronLeft
+import androidx.compose.material.icons.outlined.ChevronRight
+import androidx.compose.material.icons.outlined.CropFree
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.HeadsetOff
 import androidx.compose.material.icons.automirrored.outlined.List
+import androidx.compose.material.icons.automirrored.outlined.ViewQuilt
 import androidx.compose.material.icons.outlined.Replay
 import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -56,6 +61,7 @@ import org.hello.reader.core.model.Book
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -65,7 +71,10 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -134,6 +143,8 @@ internal fun ReaderTopBar(
     onOpenSearch: () -> Unit = {},
     onToggleAudioOnlyView: (() -> Unit)? = null,
     isAudioOnlyView: Boolean = false,
+    isComicGuidedMode: Boolean? = null,
+    onToggleComicGuidedMode: (() -> Unit)? = null,
 ) {
     Surface(color = MaterialTheme.colorScheme.surfaceContainer) {
         Column(Modifier.statusBarsPadding()) {
@@ -162,6 +173,53 @@ internal fun ReaderTopBar(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                }
+                if (isComicGuidedMode != null && onToggleComicGuidedMode != null) {
+                    val toggleDesc = stringResource(
+                        if (isComicGuidedMode) R.string.comic_switch_to_page else R.string.comic_switch_to_guided,
+                    )
+                    Surface(
+                        onClick = onToggleComicGuidedMode,
+                        shape = RoundedCornerShape(18.dp),
+                        color = if (isComicGuidedMode) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (isComicGuidedMode) {
+                            MaterialTheme.colorScheme.onPrimaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        },
+                        border = BorderStroke(
+                            1.dp,
+                            if (isComicGuidedMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier
+                            .heightIn(min = 36.dp)
+                            .padding(end = 2.dp)
+                            .semantics { contentDescription = toggleDesc },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isComicGuidedMode) Icons.AutoMirrored.Outlined.ViewQuilt else Icons.Outlined.CropFree,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (isComicGuidedMode) R.string.comic_mode_guided_short else R.string.comic_mode_page_short,
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
                     }
                 }
                 if (onToggleAudioOnlyView != null) {
@@ -220,6 +278,7 @@ internal fun ReaderTopBar(
 @Composable
 internal fun ReaderToolbar(
     status: ReaderStatus,
+    onCycleProgress: () -> Unit,
     audio: AudioControls?,
     onListen: (() -> Unit)?,
     modifier: Modifier = Modifier,
@@ -249,15 +308,7 @@ internal fun ReaderToolbar(
             } else {
                 ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
             }
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(top = Spacing.XXS, bottom = Spacing.XXS),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(status.percentLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(status.detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
+            ProgressTapLabel(status, onCycleProgress, Modifier.fillMaxWidth(), Alignment.Center)
             when {
                 audio != null -> Row(
                     Modifier
@@ -310,6 +361,7 @@ internal fun ReaderToolbar(
 internal fun ReaderMiniPlayerCard(
     book: Book,
     status: ReaderStatus,
+    onCycleProgress: () -> Unit,
     audio: AudioControls,
     onOpenAudioOnlyView: () -> Unit,
     modifier: Modifier = Modifier,
@@ -356,28 +408,8 @@ internal fun ReaderMiniPlayerCard(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    val posLabel = when {
-                        status.pageLabel.isNotBlank() && status.detail.isNotBlank() ->
-                            "${status.pageLabel} · ${status.detail}"
-                        status.pageLabel.isNotBlank() -> status.pageLabel
-                        else -> status.detail
-                    }
-                    if (posLabel.isNotBlank()) {
-                        Text(
-                            posLabel,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                    ProgressTapLabel(status, onCycleProgress, Modifier.fillMaxWidth(), Alignment.CenterStart)
                 }
-                Text(
-                    status.percentLabel,
-                    style = MaterialTheme.typography.labelMedium,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
             }
 
             Box(Modifier.padding(top = 2.dp)) {
@@ -413,6 +445,7 @@ internal fun ReaderMiniPlayerCard(
 @Composable
 internal fun TabletopAudioControls(
     status: ReaderStatus,
+    onCycleProgress: () -> Unit,
     audio: AudioControls?,
     bookTitle: String?,
     chapterTitle: String?,
@@ -471,13 +504,7 @@ internal fun TabletopAudioControls(
                 } else {
                     ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
                 }
-                Row(
-                    Modifier.fillMaxWidth().padding(top = Spacing.XXS),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(status.percentLabel, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(status.detail, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
+                ProgressTapLabel(status, onCycleProgress, Modifier.fillMaxWidth(), Alignment.Center)
             }
 
             if (audio != null) {
@@ -520,24 +547,58 @@ internal fun TabletopAudioControls(
     }
 }
 
-/** Chapter and progress, faint, under the text while the chrome is hidden. */
+/** The tappable progress line inside the reader's controls; Nothing still leaves something to tap. */
 @Composable
-internal fun QuietFooter(status: ReaderStatus, modifier: Modifier = Modifier) {
+private fun ProgressTapLabel(status: ReaderStatus, onClick: () -> Unit, modifier: Modifier, alignment: Alignment) {
+    Box(
+        modifier
+            .heightIn(min = Spacing.Touch)
+            .clip(RoundedCornerShape(Spacing.Touch / 2))
+            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.progress_change), onClick = onClick),
+        contentAlignment = alignment,
+    ) {
+        Text(
+            if (status.isHidden) stringResource(R.string.progress_hidden) else status.label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+/**
+ * Chapter and progress, faint, under the text while the chrome is hidden; blank for Nothing. It
+ * takes no touches itself (see [bottomBandTap]), only offers the tap to screen readers.
+ * [overText] gives it the page's color where text scrolls underneath.
+ */
+@Composable
+internal fun QuietFooter(status: ReaderStatus, overText: Boolean, onCycleProgress: () -> Unit, modifier: Modifier = Modifier) {
     val faint = MaterialTheme.colorScheme.onSurfaceVariant
+    val change = stringResource(R.string.progress_change)
+    val description = if (status.isHidden) stringResource(R.string.progress_hidden) else "${status.chapter}, ${status.label}"
     Row(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = Spacing.L, vertical = Spacing.S),
+            .heightIn(min = PageBottomPadding)
+            .then(if (overText && !status.isHidden) Modifier.background(MaterialTheme.colorScheme.background) else Modifier)
+            .clearAndSetSemantics {
+                contentDescription = description
+                role = Role.Button
+                onClick(change) {
+                    onCycleProgress()
+                    true
+                }
+            }
+            .padding(horizontal = Spacing.L, vertical = Spacing.XXS),
         horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(status.chapter, style = MaterialTheme.typography.labelMedium, color = faint, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-        Spacer(Modifier.width(Spacing.S))
-        Text(
-            listOf(status.detail, status.percentLabel).filter { it.isNotEmpty() }.joinToString(" · "),
-            style = MaterialTheme.typography.labelMedium,
-            color = faint,
-            maxLines = 1,
-        )
+        if (!status.isHidden) {
+            Text(status.chapter, style = MaterialTheme.typography.labelMedium, color = faint, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+            Spacer(Modifier.width(Spacing.S))
+            Text(status.label, style = MaterialTheme.typography.labelMedium, color = faint, maxLines = 1)
+        }
     }
 }
 
@@ -1104,5 +1165,169 @@ private fun ControlChip(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.Center,
         ) { content() }
+    }
+}
+
+/**
+ * Floating Guided Panel View HUD: physical left/right edge `<` / `>` panel-step chevrons and a
+ * bottom progress pill (`3/22 · 1/5`) with one-tap full-page peek.
+ *
+ * Uses [AbsoluteAlignment] so RTL device locales never swap physical left/right chevron placement.
+ * Adapts automatically for OLED/LCD phones, foldables, tablets, and high-contrast E-Ink displays.
+ */
+@Composable
+internal fun ComicGuidedHudOverlay(
+    pageIndex: Int,
+    pageCount: Int,
+    panelNumber: Int?,
+    totalPanels: Int,
+    isPeekingFullPage: Boolean,
+    isRtl: Boolean,
+    isEInk: Boolean,
+    isDarkPage: Boolean,
+    chromeVisible: Boolean,
+    canStepLeft: Boolean,
+    canStepRight: Boolean,
+    onStepLeft: () -> Unit,
+    onStepRight: () -> Unit,
+    onToggleFullPagePeek: () -> Unit,
+    modifier: Modifier = Modifier,
+    /** Last panel number when the camera shows a group of tiny panels (e.g. 3–4), else null. */
+    panelRangeEnd: Int? = null,
+    /** 1-based step through a tall or wide panel, and how many steps it has (1 = not stepped). */
+    subStep: Int = 1,
+    subStepCount: Int = 1,
+) {
+    val surfaceBg = if (isEInk) {
+        if (isDarkPage) Color.Black else Color.White
+    } else {
+        Color(0xB818181B)
+    }
+    val surfaceFg = if (isEInk) {
+        if (isDarkPage) Color.White else Color.Black
+    } else {
+        Color.White
+    }
+    val surfaceBorder = if (isEInk) {
+        BorderStroke(1.5.dp, surfaceFg)
+    } else {
+        BorderStroke(1.dp, Color.White.copy(alpha = 0.18f))
+    }
+    val elevation = if (isEInk) 0.dp else 4.dp
+
+    val leftDescription = stringResource(if (isRtl) R.string.comic_next_panel else R.string.comic_previous_panel)
+    val rightDescription = stringResource(if (isRtl) R.string.comic_previous_panel else R.string.comic_next_panel)
+
+    Box(modifier = modifier.fillMaxSize()) {
+        if (canStepLeft) {
+            Surface(
+                onClick = onStepLeft,
+                shape = RoundedCornerShape(14.dp),
+                color = surfaceBg,
+                contentColor = surfaceFg,
+                border = surfaceBorder,
+                shadowElevation = elevation,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.CenterLeft)
+                    .padding(horizontal = 10.dp)
+                    .size(width = 44.dp, height = 48.dp)
+                    .semantics { contentDescription = leftDescription },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronLeft,
+                        contentDescription = null,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
+            }
+        }
+
+        if (canStepRight) {
+            Surface(
+                onClick = onStepRight,
+                shape = RoundedCornerShape(14.dp),
+                color = surfaceBg,
+                contentColor = surfaceFg,
+                border = surfaceBorder,
+                shadowElevation = elevation,
+                modifier = Modifier
+                    .align(AbsoluteAlignment.CenterRight)
+                    .padding(horizontal = 10.dp)
+                    .size(width = 44.dp, height = 48.dp)
+                    .semantics { contentDescription = rightDescription },
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Outlined.ChevronRight,
+                        contentDescription = null,
+                        modifier = Modifier.size(28.dp),
+                    )
+                }
+            }
+        }
+
+        if (!chromeVisible && pageCount > 0) {
+            val progressText = if (panelNumber != null && totalPanels > 1 && !isPeekingFullPage) {
+                when {
+                    panelRangeEnd != null && panelRangeEnd > panelNumber -> stringResource(
+                        R.string.comic_panel_range_progress, pageIndex + 1, pageCount, panelNumber, panelRangeEnd, totalPanels,
+                    )
+                    subStepCount > 1 -> stringResource(
+                        R.string.comic_panel_step_progress, pageIndex + 1, pageCount, panelNumber, totalPanels, subStep, subStepCount,
+                    )
+                    else -> stringResource(R.string.comic_panel_progress, pageIndex + 1, pageCount, panelNumber, totalPanels)
+                }
+            } else {
+                stringResource(R.string.comic_page_progress, pageIndex + 1, pageCount)
+            }
+            val canPeek = totalPanels > 1
+            Surface(
+                onClick = { if (canPeek) onToggleFullPagePeek() },
+                enabled = canPeek,
+                shape = RoundedCornerShape(20.dp),
+                color = surfaceBg,
+                contentColor = surfaceFg,
+                border = surfaceBorder,
+                shadowElevation = elevation,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 8.dp),
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = progressText,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                    )
+                    if (canPeek) {
+                        Box(
+                            Modifier
+                                .width(1.dp)
+                                .height(14.dp)
+                                .background(surfaceFg.copy(alpha = 0.3f)),
+                        )
+                        Icon(
+                            imageVector = if (isPeekingFullPage) Icons.AutoMirrored.Outlined.ViewQuilt else Icons.Outlined.CropFree,
+                            contentDescription = null,
+                            modifier = Modifier.size(15.dp),
+                        )
+                        Text(
+                            text = stringResource(
+                                if (isPeekingFullPage) R.string.comic_resume_panel else R.string.comic_full_page_peek,
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                        )
+                    }
+                }
+            }
+        }
     }
 }

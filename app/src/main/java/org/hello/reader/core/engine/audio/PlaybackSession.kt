@@ -6,6 +6,7 @@ import org.hello.reader.core.engine.smil.SmilParNode
 import org.hello.reader.core.engine.smil.SmilSyncEngine
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.SyncCheckpoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import org.hello.reader.core.util.AppLog
 
 /** What the mini player shows. */
 data class NowPlaying(
@@ -264,7 +266,15 @@ class PlaybackSession(
 
     suspend fun persistCheckpoint(checkpoint: SyncCheckpoint, timeoutMs: Long = 1500L) {
         withTimeoutOrNull(timeoutMs) {
-            runCatching { saveCheckpoint(checkpoint) }
+            try {
+                saveCheckpoint(checkpoint)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Retried/surfaced in E5 (see e1-inventory.md): a lost checkpoint loses the position.
+                AppLog.e(TAG_PLAYBACK_SESSION, "Failed to persist playback checkpoint", e)
+                null
+            }
         }
     }
 
@@ -324,9 +334,9 @@ class PlaybackSession(
             val currentIndex = bg.handoff.chapters.indexAt(bg.positionMs) ?: 0
             val currentChapter = bg.handoff.chapters[currentIndex]
             val startMs = currentChapter?.startMs ?: 0L
-            val restart = bg.positionMs - startMs > 3_000L || currentIndex == 0
-            val targetChapter = if (restart) currentChapter else bg.handoff.chapters[currentIndex - 1]
-            val targetMs = targetChapter?.startMs ?: 0L
+            val previous = bg.handoff.chapters.previousTimed(currentIndex)
+            val restart = bg.positionMs - startMs > 3_000L || previous == null
+            val targetMs = if (restart) startMs else previous?.startMs ?: startMs
             controller.seekTo(targetMs)
             bg.positionMs = targetMs
             tick(bg)
@@ -345,8 +355,8 @@ class PlaybackSession(
         val bg = background
         if (bg != null && bg.handoff.chapters.hasTiming) {
             val currentIndex = bg.handoff.chapters.indexAt(bg.positionMs) ?: 0
-            val nextChapter = bg.handoff.chapters[currentIndex + 1]
-            if (nextChapter != null && nextChapter.startMs != null) {
+            val nextChapter = bg.handoff.chapters.nextTimed(currentIndex)
+            if (nextChapter?.startMs != null) {
                 val targetMs = nextChapter.startMs
                 controller.seekTo(targetMs)
                 bg.positionMs = targetMs
@@ -495,7 +505,16 @@ class PlaybackSession(
 
     private fun save(bg: Background) {
         val checkpoint = checkpointOf(bg)
-        scope.launch { runCatching { saveCheckpoint(checkpoint) } }
+        scope.launch {
+            try {
+                saveCheckpoint(checkpoint)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                // Retried/surfaced in E5 (see e1-inventory.md): a lost checkpoint loses the position.
+                AppLog.e(TAG_PLAYBACK_SESSION, "Failed to save background playback checkpoint", e)
+            }
+        }
     }
 
     private fun stopTicker() {
@@ -525,3 +544,5 @@ class PlaybackSession(
         fun mediaIdPrefix(bookId: String): String = "track_${bookId}_"
     }
 }
+
+private const val TAG_PLAYBACK_SESSION = "PlaybackSession"

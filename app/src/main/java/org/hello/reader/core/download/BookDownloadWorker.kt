@@ -1,25 +1,39 @@
 package org.hello.reader.core.download
 
+import android.app.NotificationChannel
+import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.SystemClock
+import androidx.core.app.NotificationCompat
 import androidx.room.withTransaction
 import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequest
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
+import org.hello.reader.R
 import org.hello.reader.app.HelloApplication
 import org.hello.reader.core.database.dao.BookDao
 import org.hello.reader.core.database.dao.BookDownloadDao
 import org.hello.reader.core.database.entity.BookDownloadEntity
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
+import org.hello.reader.core.error.AppError
+import org.hello.reader.core.error.toStorageAppError
+import org.hello.reader.core.util.AppLog
 import org.hello.reader.core.model.ServerProfile
 import org.hello.reader.core.network.StorytellerApi
 import org.hello.reader.core.util.NaturalFileOrder
+import org.hello.reader.core.util.SafePaths
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -47,6 +61,17 @@ class BookDownloadWorker(
     params: WorkerParameters,
 ) : CoroutineWorker(appContext, params) {
 
+    override suspend fun getForegroundInfo(): ForegroundInfo {
+        val bookId = inputData.getString(KEY_BOOK_ID).orEmpty()
+        val serverId = inputData.getString(KEY_SERVER_ID).orEmpty()
+        val userId = inputData.getString(KEY_USER_ID).orEmpty()
+        val title = runCatching {
+            val container = (applicationContext as? HelloApplication)?.container
+            container?.database?.bookDao()?.getBookById(bookId, serverId, userId)?.title
+        }.getOrNull()
+        return createForegroundInfo(bookId = bookId, bookTitle = title, progressPercent = null)
+    }
+
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val bookId = inputData.getString(KEY_BOOK_ID) ?: return@withContext Result.failure()
         val serverId = inputData.getString(KEY_SERVER_ID) ?: return@withContext Result.failure()
@@ -69,6 +94,12 @@ class BookDownloadWorker(
             runCatching { BookMediaType.valueOf(it) }.getOrNull()
         }
 
+        val bookTitle = bookDao.getBookById(bookId, serverId, userId)?.title
+        promoteForeground(createForegroundInfo(bookId = bookId, bookTitle = bookTitle, progressPercent = null))
+
+        var lastNotifiedPercent = -1
+        var lastNotifiedAtMs = 0L
+
         executeDownload(
             bookId = bookId,
             serverId = serverId,
@@ -80,8 +111,77 @@ class BookDownloadWorker(
             api = api,
             jobProfile = jobProfile,
             runInTransaction = { block -> database.withTransaction(block) },
-            onProgressReport = { fraction -> setProgress(workDataOf(KEY_PROGRESS to fraction)) },
+            onProgressReport = { fraction ->
+                setProgress(workDataOf(KEY_PROGRESS to fraction))
+                val percent = (fraction * 100f).toInt().coerceIn(0, 100)
+                val now = SystemClock.elapsedRealtime()
+                if (percent == 100 || percent - lastNotifiedPercent >= 5 || now - lastNotifiedAtMs >= 1_000L) {
+                    lastNotifiedPercent = percent
+                    lastNotifiedAtMs = now
+                    promoteForeground(createForegroundInfo(bookId = bookId, bookTitle = bookTitle, progressPercent = percent))
+                }
+            },
         )
+    }
+
+    private suspend fun promoteForeground(info: ForegroundInfo) {
+        try {
+            setForeground(info)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Android 12+ may refuse background foreground-service start if quota/state disallows it;
+            // continue downloading normally instead of aborting the work.
+            AppLog.w("BookDownloadWorker", "Foreground promotion unavailable: ${e.message}")
+        }
+    }
+
+    private fun createForegroundInfo(
+        bookId: String,
+        bookTitle: String?,
+        progressPercent: Int?,
+    ): ForegroundInfo {
+        ensureNotificationChannel()
+        val title = if (!bookTitle.isNullOrBlank()) {
+            applicationContext.getString(R.string.download_notification_title, bookTitle)
+        } else {
+            applicationContext.getString(R.string.download_notification_generic_title)
+        }
+        val text = if (progressPercent != null) {
+            applicationContext.getString(R.string.reader_downloading_progress, progressPercent)
+        } else {
+            applicationContext.getString(R.string.download_notification_starting)
+        }
+        val notification = NotificationCompat.Builder(applicationContext, DOWNLOAD_NOTIFICATION_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_book)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setProgress(100, progressPercent ?: 0, progressPercent == null)
+            .build()
+        val notificationId = NOTIFICATION_ID_BASE + (bookId.hashCode() and 0x7FFF)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(notificationId, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(notificationId, notification)
+        }
+    }
+
+    private fun ensureNotificationChannel() {
+        val manager = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        if (manager.getNotificationChannel(DOWNLOAD_NOTIFICATION_CHANNEL_ID) != null) return
+        val channel = NotificationChannel(
+            DOWNLOAD_NOTIFICATION_CHANNEL_ID,
+            applicationContext.getString(R.string.download_notification_channel_name),
+            NotificationManager.IMPORTANCE_LOW,
+        ).apply {
+            description = applicationContext.getString(R.string.download_notification_channel_desc)
+            setShowBadge(false)
+        }
+        manager.createNotificationChannel(channel)
     }
 
     companion object {
@@ -102,9 +202,40 @@ class BookDownloadWorker(
             val bearerHeader = "Bearer ${jobProfile.authToken}"
 
             val book = bookDao.getBookById(bookId, serverId, userId)
-                ?: return Result.failure()
+                ?: return Result.failure(
+                    workDataOf(
+                        KEY_BOOK_ID to bookId,
+                        KEY_SERVER_ID to serverId,
+                        KEY_USER_ID to userId,
+                        KEY_REQUESTED_MEDIA_TYPE to (requestedMediaType?.name ?: BookMediaType.EBOOK_ONLY.name),
+                        KEY_ERROR to ERROR_GENERIC,
+                        KEY_ERROR_RECOVERY to AppError.Storage.Generic().recovery.name,
+                    ),
+                )
 
             val targetMediaType = requestedMediaType ?: book.mediaType
+
+            val existingFormatRow = downloadDao.getDownload(bookId, serverId, userId, targetMediaType)
+            val formatCreatedAt = existingFormatRow?.createdAt ?: System.currentTimeMillis()
+            val updateFormatProgress: suspend (Float) -> Unit = { fraction ->
+                if (existingFormatRow?.downloadStatus != DownloadStatus.DOWNLOADED) {
+                    downloadDao.upsertDownload(
+                        BookDownloadEntity(
+                            bookId = bookId,
+                            serverId = serverId,
+                            userId = userId,
+                            format = targetMediaType,
+                            localPath = existingFormatRow?.localPath.orEmpty(),
+                            sizeBytes = existingFormatRow?.sizeBytes ?: 0L,
+                            downloadStatus = DownloadStatus.DOWNLOADING,
+                            downloadProgress = fraction,
+                            sha256 = existingFormatRow?.sha256,
+                            createdAt = formatCreatedAt,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                }
+            }
 
             bookDao.updateDownloadProgress(
                 bookId = bookId,
@@ -113,6 +244,7 @@ class BookDownloadWorker(
                 status = DownloadStatus.DOWNLOADING,
                 progress = 0f,
             )
+            updateFormatProgress(0f)
 
             var tempFile: File? = null
             return try {
@@ -129,9 +261,32 @@ class BookDownloadWorker(
                     null
                 }
 
-                val targetDir = bookDirectory(filesDir, serverId, bookId).apply {
-                    mkdirs()
+                val targetDir = bookDirectory(filesDir, serverId, bookId)
+                if (targetDir == null) {
+                    runInTransaction {
+                        restoreRemainingDownloadsAfterAbort(
+                            bookDao = bookDao,
+                            downloadDao = downloadDao,
+                            fallbackBook = book,
+                            bookId = bookId,
+                            serverId = serverId,
+                            userId = userId,
+                            abortedMediaType = targetMediaType,
+                            emptyStatus = DownloadStatus.FAILED,
+                        )
+                    }
+                    return Result.failure(
+                        workDataOf(
+                            KEY_BOOK_ID to bookId,
+                            KEY_SERVER_ID to serverId,
+                            KEY_USER_ID to userId,
+                            KEY_REQUESTED_MEDIA_TYPE to targetMediaType.name,
+                            KEY_ERROR to ERROR_UNSAFE_IDENTIFIER,
+                            KEY_ERROR_RECOVERY to AppError.Storage.UnsafeIdentifier.recovery.name,
+                        ),
+                    )
                 }
+                targetDir.mkdirs()
 
                 val candidateUrls: List<String> = when (targetMediaType) {
                     BookMediaType.READALOUD -> listOfNotNull(
@@ -183,6 +338,7 @@ class BookDownloadWorker(
                                     status = DownloadStatus.DOWNLOADING,
                                     progress = fraction,
                                 )
+                                updateFormatProgress(fraction)
                             },
                         )
                         if (partFile.length() > 0) {
@@ -338,6 +494,8 @@ class BookDownloadWorker(
                 throw e
             } catch (e: Exception) {
                 tempFile?.delete()
+                val appError = e.toStorageAppError()
+                AppLog.w("BookDownloadWorker", "Download failed for bookId=$bookId: ${e.message} (appError=$appError, recovery=${appError.recovery})", e)
                 runInTransaction {
                     restoreRemainingDownloadsAfterAbort(
                         bookDao = bookDao,
@@ -350,7 +508,23 @@ class BookDownloadWorker(
                         emptyStatus = DownloadStatus.FAILED,
                     )
                 }
-                Result.failure()
+                val errorCode = when (appError) {
+                    is AppError.Storage.DiskFull -> ERROR_DISK_FULL
+                    is AppError.Storage.CorruptFile -> ERROR_CORRUPT_FILE
+                    is AppError.Storage.Interrupted -> ERROR_INTERRUPTED
+                    is AppError.Storage.UnsafeIdentifier -> ERROR_UNSAFE_IDENTIFIER
+                    else -> ERROR_GENERIC
+                }
+                Result.failure(
+                    workDataOf(
+                        KEY_BOOK_ID to bookId,
+                        KEY_SERVER_ID to serverId,
+                        KEY_USER_ID to userId,
+                        KEY_REQUESTED_MEDIA_TYPE to targetMediaType.name,
+                        KEY_ERROR to errorCode,
+                        KEY_ERROR_RECOVERY to appError.recovery.name,
+                    ),
+                )
             }
         }
 
@@ -544,21 +718,34 @@ class BookDownloadWorker(
         audioExtractDir.mkdirs()
 
         try {
+            var entryCount = 0
+            val canonicalBase = audioExtractDir.canonicalPath
             java.util.zip.ZipFile(zipFile).use { zip ->
                 val entries = zip.entries()
                 while (entries.hasMoreElements()) {
+                    entryCount++
+                    if (entryCount > org.hello.reader.core.util.ArchiveSecurity.MAX_ZIP_ENTRIES) {
+                        throw IOException("Audio zip exceeds maximum entry count")
+                    }
                     val entry = entries.nextElement()
                     if (entry.isDirectory) continue
-                    val ext = entry.name.substringAfterLast('.', "").lowercase()
+                    val normName = entry.name.replace('\\', '/')
+                    val baseName = normName.substringAfterLast('/')
+                    if (normName.startsWith("__MACOSX/", ignoreCase = true) || baseName.startsWith("._")) continue
+                    if (!org.hello.reader.core.util.ArchiveSecurity.isSafeEntryName(normName)) continue
+                    val ext = baseName.substringAfterLast('.', "").lowercase()
                     if (ext !in audioExts) continue
 
                     val outFile = File(audioExtractDir, entry.name)
-                    if (!outFile.canonicalPath.startsWith(audioExtractDir.canonicalPath + File.separator)) {
+                    if (!outFile.canonicalPath.startsWith(canonicalBase + File.separator)) {
                         continue
                     }
                     outFile.parentFile?.mkdirs()
+                    val freeBytes = org.hello.reader.core.util.ArchiveSecurity.freeBytes(audioExtractDir)
                     zip.getInputStream(entry).use { input ->
-                        FileOutputStream(outFile).use { output -> input.copyTo(output) }
+                        FileOutputStream(outFile).use { output ->
+                            org.hello.reader.core.util.ArchiveSecurity.copyEntry(input, output, entry.compressedSize, freeBytes)
+                        }
                     }
                     audioFiles += outFile
                 }
@@ -568,12 +755,18 @@ class BookDownloadWorker(
             throw IOException("Failed to unpack audio zip: ${e.message}", e)
         }
 
-        if (audioFiles.isNotEmpty()) {
-            zipFile.delete()
+        if (audioFiles.isEmpty()) {
+            // Without this the zip itself would be registered as a downloaded audiobook.
+            audioExtractDir.deleteRecursively()
+            throw IOException("Downloaded audio ZIP is corrupt: no track could be unpacked")
         }
+        zipFile.delete()
         return audioFiles.sortedWith(NaturalFileOrder)
     }
 
+        const val TAG_DOWNLOAD = "book_download"
+        const val DOWNLOAD_NOTIFICATION_CHANNEL_ID = "hello_book_downloads"
+        private const val NOTIFICATION_ID_BASE = 41_000
         const val KEY_BOOK_ID = "book_id"
         const val KEY_SERVER_ID = "server_id"
         const val KEY_USER_ID = "user_id"
@@ -581,6 +774,13 @@ class BookDownloadWorker(
         const val KEY_LOCAL_PATH = "local_path"
         const val KEY_SHA256 = "sha256"
         const val KEY_REQUESTED_MEDIA_TYPE = "requested_media_type"
+        const val KEY_ERROR = "error"
+        const val KEY_ERROR_RECOVERY = "error_recovery"
+        const val ERROR_UNSAFE_IDENTIFIER = "UnsafeIdentifier"
+        const val ERROR_DISK_FULL = "DiskFull"
+        const val ERROR_CORRUPT_FILE = "CorruptFile"
+        const val ERROR_INTERRUPTED = "Interrupted"
+        const val ERROR_GENERIC = "Generic"
 
         fun uniqueWorkName(serverId: String, bookId: String, format: BookMediaType? = null): String =
             if (format != null) "hello_book_download_${serverId}_${bookId}_${format.name.lowercase()}"
@@ -589,9 +789,37 @@ class BookDownloadWorker(
         /**
          * Sandbox directory per `ARCHITECTURE.md` Section 7:
          * `files/servers/{server_id}/books/{book_id}/`
+         *
+         * Returns null if [serverId] or [bookId] fails [SafePaths.isSafeId] or attempts traversal.
          */
-        fun bookDirectory(filesDir: File, serverId: String, bookId: String): File =
-            File(filesDir, "servers/$serverId/books/$bookId")
+        fun bookDirectory(filesDir: File, serverId: String, bookId: String): File? =
+            SafePaths.resolveInside(filesDir, "servers", serverId, "books", bookId)
+
+        internal fun buildDownloadRequest(
+            serverId: String,
+            userId: String,
+            bookId: String,
+            requestedMediaType: String? = null,
+        ): OneTimeWorkRequest {
+            val data: Data = workDataOf(
+                KEY_BOOK_ID to bookId,
+                KEY_SERVER_ID to serverId,
+                KEY_USER_ID to userId,
+                KEY_REQUESTED_MEDIA_TYPE to requestedMediaType,
+            )
+            return OneTimeWorkRequestBuilder<BookDownloadWorker>()
+                .setInputData(data)
+                .setConstraints(
+                    Constraints.Builder()
+                        .setRequiredNetworkType(NetworkType.CONNECTED)
+                        .build(),
+                )
+                .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
+                .addTag(TAG_DOWNLOAD)
+                .addTag(serverId)
+                .addTag(bookId)
+                .build()
+        }
 
         fun enqueue(
             context: Context,
@@ -601,22 +829,7 @@ class BookDownloadWorker(
             requestedMediaType: String? = null,
         ) {
             val format = requestedMediaType?.let { runCatching { BookMediaType.valueOf(it) }.getOrNull() }
-            val data: Data = workDataOf(
-                KEY_BOOK_ID to bookId,
-                KEY_SERVER_ID to serverId,
-                KEY_USER_ID to userId,
-                KEY_REQUESTED_MEDIA_TYPE to requestedMediaType,
-            )
-            val request = OneTimeWorkRequestBuilder<BookDownloadWorker>()
-                .setInputData(data)
-                .setConstraints(
-                    Constraints.Builder()
-                        .setRequiredNetworkType(NetworkType.CONNECTED)
-                        .build(),
-                )
-                .addTag(serverId)
-                .addTag(bookId)
-                .build()
+            val request = buildDownloadRequest(serverId, userId, bookId, requestedMediaType)
 
             WorkManager.getInstance(context).enqueueUniqueWork(
                 uniqueWorkName(serverId, bookId, format),

@@ -97,6 +97,7 @@ fun BookDetailScreen(
     onBack: () -> Unit,
     onOpen: (Book) -> Unit,
     onOpenAudio: (Book) -> Unit = onOpen,
+    onResumeBook: (Book) -> Unit = onOpen,
     onOpenSeries: (String) -> Unit = {},
     onOpenCollection: (String) -> Unit = {},
     onSearchCreator: (String) -> Unit = {},
@@ -408,7 +409,7 @@ fun BookDetailScreen(
                 Button(
                     onClick = {
                         val target = if (isReadaloud) book.copy(mediaType = BookMediaType.READALOUD) else book
-                        onOpen(target)
+                        onResumeBook(target)
                     },
                     modifier = Modifier.weight(1f).height(48.dp),
                 ) {

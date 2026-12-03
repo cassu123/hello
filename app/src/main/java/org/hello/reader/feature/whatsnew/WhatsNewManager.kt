@@ -3,6 +3,7 @@ package org.hello.reader.feature.whatsnew
 import android.content.Context
 import android.content.SharedPreferences
 import android.os.Build
+import androidx.core.content.edit
 import org.hello.reader.BuildConfig
 
 /**
@@ -51,7 +52,7 @@ class SharedPreferencesWhatsNewStorage(
     }
 
     override fun setLastSeenVersionCode(versionCode: Int) {
-        prefs.edit().putInt(KEY_LAST_SEEN_VERSION_CODE, versionCode).apply()
+        prefs.edit { putInt(KEY_LAST_SEEN_VERSION_CODE, versionCode) }
     }
 
     companion object {

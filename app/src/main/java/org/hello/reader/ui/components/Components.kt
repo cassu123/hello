@@ -41,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
@@ -308,12 +309,15 @@ fun <T> SegmentedPills(
     onSelect: (T) -> Unit,
     modifier: Modifier = Modifier,
     height: Dp = 44.dp,
+    shape: Shape = RoundedCornerShape(Radius.Control),
+    selectedShape: Shape = RoundedCornerShape(Radius.Control - 3.dp),
+    selectedColor: Color = MaterialTheme.colorScheme.surface,
     content: @Composable (option: T, isSelected: Boolean) -> Unit,
 ) {
     Row(
         modifier
             .height(height)
-            .clip(RoundedCornerShape(Radius.Control))
+            .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceContainerHigh)
             .padding(4.dp),
         horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -324,8 +328,8 @@ fun <T> SegmentedPills(
                 Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(Radius.Control - 3.dp))
-                    .background(if (isSelected) MaterialTheme.colorScheme.surface else Color.Transparent)
+                    .clip(selectedShape)
+                    .background(if (isSelected) selectedColor else Color.Transparent)
                     .selectable(selected = isSelected, role = Role.RadioButton, onClick = { onSelect(option) }),
                 contentAlignment = Alignment.Center,
             ) {

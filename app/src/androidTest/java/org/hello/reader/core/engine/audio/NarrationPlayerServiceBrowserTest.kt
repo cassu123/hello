@@ -89,4 +89,22 @@ class NarrationPlayerServiceBrowserTest {
             childrenIds,
         )
     }
+
+    @Test
+    fun su6UntrustedCommandsHaveNoLibraryBrowsingButKeepSkip() {
+        val untrusted = NarrationPlayerService.buildUntrustedSessionCommands()
+        val full = NarrationPlayerService.buildSessionCommands()
+        for (code in listOf(
+            androidx.media3.session.SessionCommand.COMMAND_CODE_LIBRARY_GET_LIBRARY_ROOT,
+            androidx.media3.session.SessionCommand.COMMAND_CODE_LIBRARY_GET_CHILDREN,
+            androidx.media3.session.SessionCommand.COMMAND_CODE_LIBRARY_GET_ITEM,
+            androidx.media3.session.SessionCommand.COMMAND_CODE_LIBRARY_SEARCH,
+            androidx.media3.session.SessionCommand.COMMAND_CODE_LIBRARY_SUBSCRIBE,
+        )) {
+            org.junit.Assert.assertFalse("untrusted must not have library command $code", untrusted.contains(code))
+            assertTrue("trusted keeps library command $code", full.contains(code))
+        }
+        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_REWIND_30))
+        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_FORWARD_30))
+    }
 }

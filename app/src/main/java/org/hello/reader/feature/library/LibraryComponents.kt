@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
 import androidx.compose.material.icons.outlined.Audiotrack
 import androidx.compose.material.icons.outlined.Check
@@ -45,7 +46,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -87,6 +87,7 @@ import org.hello.reader.R
 import org.hello.reader.core.model.BookCollection
 import org.hello.reader.core.model.Series
 import org.hello.reader.ui.components.rememberLabels
+import org.hello.reader.ui.components.HelloBottomSheet
 
 internal const val COVER_ASPECT = 2f / 3f
 
@@ -169,15 +170,9 @@ fun ContinueHeroCard(
                         .fillMaxWidth()
                         .height(40.dp),
                 ) {
-                    if (book.mediaType.hasAudio) {
-                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(stringResource(R.string.action_play))
-                    } else {
-                        Icon(Icons.AutoMirrored.Outlined.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(Spacing.XS))
-                        Text(stringResource(R.string.action_continue))
-                    }
+                    Icon(Icons.AutoMirrored.Outlined.ArrowForward, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(Spacing.XS))
+                    Text(stringResource(R.string.action_continue))
                 }
             }
         }
@@ -606,7 +601,7 @@ fun DownloadFormatSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
 
-    ModalBottomSheet(
+    HelloBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,
@@ -978,7 +973,7 @@ fun BulkDownloadSheet(
     var selectedEbook by remember(hasAnyEbook, hasAnyReadaloud) { mutableStateOf(!hasAnyReadaloud && hasAnyEbook) }
     var selectedAudio by remember(hasAnyAudio) { mutableStateOf(false) }
 
-    ModalBottomSheet(
+    HelloBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface,

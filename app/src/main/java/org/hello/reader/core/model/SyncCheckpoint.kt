@@ -24,33 +24,37 @@ data class SyncCheckpoint(
 ) {
     /**
      * True when this position and [remote] point at clearly different places in the book, so the
-     * user should pick one: audio clocks more than [thresholdMs] apart, or reading progress at least
-     * [TEXT_ONLY_PROGRESS_THRESHOLD_PERCENT] apart. Storyteller v2 positions are Readium locators
-     * with no audio clock, so audio is compared only when both sides have one; otherwise a local
-     * listening position would never match the server's and the prompt would repeat forever.
+     * user should pick one. Compare absolute audio clocks when available, then estimate elapsed time
+     * from book progress when a duration is known. A v2 audio locator's fragment is track-relative,
+     * so subtracting it from an absolute playback position can report a conflict on every sync.
      */
     fun conflictsWith(remote: SyncCheckpoint, thresholdMs: Long = CONFLICT_THRESHOLD_MS): Boolean {
-        if (bookId != remote.bookId || serverId != remote.serverId) return false
+        if (bookId != remote.bookId || serverId != remote.serverId || userId != remote.userId) return false
         if (activeSentenceId != null && activeSentenceId == remote.activeSentenceId && readingCfi == remote.readingCfi) {
             return false
         }
-        if (hasAudioClock && remote.hasAudioClock) {
-            return abs(audioPositionMs - remote.audioPositionMs) > thresholdMs
+        if (hasAbsoluteAudioClock && remote.hasAbsoluteAudioClock) {
+            return abs(audioPositionMs.toDouble() - remote.audioPositionMs) > thresholdMs
         }
-        return abs(progressPercent - remote.progressPercent) >= TEXT_ONLY_PROGRESS_THRESHOLD_PERCENT
+        val percentDifference = abs(progressPercent - remote.progressPercent)
+        val duration = maxOf(totalDurationMs, remote.totalDurationMs)
+        if (duration > 0L) {
+            return (percentDifference.toDouble() / 100) * duration > thresholdMs
+        }
+        return percentDifference >= TEXT_ONLY_PROGRESS_THRESHOLD_PERCENT
     }
 
-    private val hasAudioClock: Boolean get() = totalDurationMs > 0L || audioPositionMs > 0L
+    private val hasAbsoluteAudioClock: Boolean
+        get() = totalDurationMs > 0L || (audioPositionMs > 0L && activeSentenceId?.startsWith("t=") != true)
 
     companion object {
         const val CONFLICT_THRESHOLD_MS: Long = 60_000L
-        const val TEXT_ONLY_PROGRESS_THRESHOLD_PERCENT: Float = 5.0f
+        const val TEXT_ONLY_PROGRESS_THRESHOLD_PERCENT: Float = 1.0f
     }
 }
 
 /**
- * Represents an unresolved position conflict between local and remote checkpoints
- * that exceeds the 60-second threshold and requires user confirmation in the UI.
+ * Represents an unresolved difference between local and cloud positions awaiting the reader's choice.
  */
 data class SyncConflict(
     val bookId: String,

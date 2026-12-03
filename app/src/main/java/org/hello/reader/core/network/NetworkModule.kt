@@ -21,7 +21,9 @@ object NetworkModule {
         authInterceptor: ServerAuthInterceptor,
         enableLogging: Boolean,
     ): OkHttpClient = OkHttpClient.Builder()
+        .dns(HomeNameDns())
         .addInterceptor(authInterceptor)
+        .addNetworkInterceptor(DowngradeRedirectGuard)
         .apply {
             if (enableLogging) {
                 addInterceptor(

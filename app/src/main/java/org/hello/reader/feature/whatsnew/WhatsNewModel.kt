@@ -32,6 +32,82 @@ data class WhatsNewEntry(
 object WhatsNewRepository {
 
     val RELEASE_NOTES: Map<Int, WhatsNewEntry> = mapOf(
+        11 to WhatsNewEntry(
+            versionCode = 11,
+            versionName = "1.8.2",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v11_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v11_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v11_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v11_item_4),
+            ),
+        ),
+        10 to WhatsNewEntry(
+            versionCode = 10,
+            versionName = "1.8.1",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v10_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v10_item_2),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v10_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v10_item_4),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v10_item_5),
+            ),
+        ),
+        8 to WhatsNewEntry(
+            versionCode = 8,
+            versionName = "1.7.0",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v8_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v8_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v8_item_3),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v8_item_4),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v8_item_5),
+            ),
+        ),
+        7 to WhatsNewEntry(
+            versionCode = 7,
+            versionName = "1.6.0",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v7_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v7_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v7_item_3),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v7_item_4),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v7_item_5),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v7_item_6),
+            ),
+        ),
+        6 to WhatsNewEntry(
+            versionCode = 6,
+            versionName = "1.1.6",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v6_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v6_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v6_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v6_item_4),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v6_item_5),
+            ),
+        ),
+        5 to WhatsNewEntry(
+            versionCode = 5,
+            versionName = "1.1.5",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v5_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v5_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v5_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v5_item_4),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v5_item_5),
+            ),
+        ),
+        4 to WhatsNewEntry(
+            versionCode = 4,
+            versionName = "1.1.4",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.FASTER, textRes = R.string.whats_new_v4_item_1),
+                WhatsNewItem(tag = WhatsNewTag.FASTER, textRes = R.string.whats_new_v4_item_2),
+                WhatsNewItem(tag = WhatsNewTag.FASTER, textRes = R.string.whats_new_v4_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v4_item_4),
+            ),
+        ),
         3 to WhatsNewEntry(
             versionCode = 3,
             versionName = "1.1.3",

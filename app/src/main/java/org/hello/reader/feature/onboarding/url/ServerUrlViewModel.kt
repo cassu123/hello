@@ -11,6 +11,9 @@ import org.hello.reader.core.network.ServerUrl
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.hello.reader.core.network.InsecureHttpConsent
+import org.hello.reader.core.network.NetworkPolicy
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -23,6 +26,8 @@ sealed interface ServerStatus {
     data class Checking(val baseUrl: String) : ServerStatus
     data class Online(val baseUrl: String, val version: String?, val isCleartext: Boolean) : ServerStatus
     data class Unreachable(val baseUrl: String, val error: ConnectionError) : ServerStatus
+    /** SU8: plain http to a public address. Nothing is sent until the user ticks the consent box. */
+    data class NeedsConsent(val baseUrl: String) : ServerStatus
 }
 
 data class ServerUrlUiState(
@@ -53,6 +58,12 @@ class ServerUrlViewModel(
 
     fun retry() = scheduleCheck(_state.value.input, debounce = false)
 
+    /** SU8: the user ticked (or unticked) the unencrypted-connection consent for [baseUrl]. */
+    fun setInsecureConsent(baseUrl: String, accepted: Boolean) {
+        if (accepted) InsecureHttpConsent.acknowledgeForSetup(baseUrl) else InsecureHttpConsent.withdrawSetup(baseUrl)
+        retry()
+    }
+
     private fun scheduleCheck(input: String, debounce: Boolean) {
         checkJob?.cancel()
         if (input.isBlank()) {
@@ -69,6 +80,14 @@ class ServerUrlViewModel(
                 return
             }
             is ServerUrl.Result.Valid -> result.baseUrl
+        }
+        val needsConsent = baseUrl.toHttpUrlOrNull()?.let(NetworkPolicy::requiresConsent) == true
+        if (needsConsent && !InsecureHttpConsent.hasSetupConsent(baseUrl)) {
+            checkJob = viewModelScope.launch {
+                if (debounce) delay(debounceMs)
+                _state.update { it.copy(status = ServerStatus.NeedsConsent(baseUrl)) }
+            }
+            return
         }
         checkJob = viewModelScope.launch {
             if (debounce) delay(debounceMs)

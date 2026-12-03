@@ -16,6 +16,11 @@ interface Labels {
     /** "2h 05m left", "12m left", "<1m left". */
     fun timeLeft(ms: Long): String
     fun timeLeftInChapter(ms: Long): String
+    fun timeLeftInBook(ms: Long): String
+
+    /** "30% of chapter" for [percent] "30%". */
+    fun percentOfChapter(percent: String): String
+    fun percentOfBook(percent: String): String
 
     /** The chapter's own title, or "Chapter 3" for [index] 2. */
     fun chapter(index: Int, title: String?): String
@@ -35,6 +40,12 @@ private class ResourceLabels(private val resources: Resources) : Labels {
     }
 
     override fun timeLeftInChapter(ms: Long): String = resources.getString(R.string.time_left_in_chapter, timeLeft(ms))
+
+    override fun timeLeftInBook(ms: Long): String = resources.getString(R.string.time_left_in_book, timeLeft(ms))
+
+    override fun percentOfChapter(percent: String): String = resources.getString(R.string.percent_of_chapter, percent)
+
+    override fun percentOfBook(percent: String): String = resources.getString(R.string.percent_of_book, percent)
 
     override fun chapter(index: Int, title: String?): String =
         title?.takeIf { it.isNotBlank() } ?: resources.getString(R.string.chapter_number, index + 1)

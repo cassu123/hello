@@ -20,7 +20,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
@@ -41,6 +40,7 @@ import org.hello.reader.core.model.ServerProfile
 import org.hello.reader.ui.theme.Spacing
 import androidx.compose.ui.res.stringResource
 import org.hello.reader.R
+import org.hello.reader.ui.components.HelloBottomSheet
 
 /** Bottom sheet for switching between saved servers, removing one, or adding another. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -55,7 +55,7 @@ fun ServerSwitcherSheet(
     var pendingDelete by remember { mutableStateOf<ServerProfile?>(null) }
     var pendingRename by remember { mutableStateOf<ServerProfile?>(null) }
 
-    ModalBottomSheet(
+    HelloBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {

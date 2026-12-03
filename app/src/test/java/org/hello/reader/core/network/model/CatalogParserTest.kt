@@ -1,6 +1,7 @@
 package org.hello.reader.core.network.model
 
 import org.hello.reader.core.model.BookMediaType
+import org.hello.reader.app.storytellerCoverFallback
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -487,5 +488,61 @@ class CatalogParserTest {
     @Test(expected = IllegalArgumentException::class)
     fun `throws IllegalArgumentException on malformed json`() {
         CatalogParser.parse("{ invalid json content", serverId, userId, baseUrl)
+    }
+
+    @Test
+    fun `books without an explicit cover keep the Storyteller cover route for v1 and v2 payloads`() {
+        // Storyteller serves /api/books/{id}/cover as an alias of /api/v2/books/{id}/cover, and resolves
+        // either a numeric id or a uuid, so the parser must keep emitting the long-standing route.
+        val json = """
+            [
+              {
+                "id": 101,
+                "uuid": "abc-123-uuid",
+                "title": "Chapterhouse: Dune",
+                "authors": [{ "name": "Frank Herbert" }],
+                "ebook": { "filepath": "books/101/book.epub", "missing": 0 },
+                "readaloud": { "filepath": "books/101/synced.epub", "missing": 0, "status": "ALIGNED" }
+              },
+              {
+                "id": "legacy-1",
+                "title": "Legacy V1 Book",
+                "authors": ["Legacy Author"],
+                "has_epub": true
+              }
+            ]
+        """.trimIndent()
+
+        val books = CatalogParser.parse(json, serverId, userId, baseUrl)
+        assertEquals("https://storyteller.example.com/api/books/101/cover", books[0].coverUrl)
+        assertEquals("https://storyteller.example.com/api/books/legacy-1/cover", books[1].coverUrl)
+    }
+
+    @Test
+    fun `storytellerCoverFallback toggles the audio cover on the same origin and path`() {
+        val fallback: (String) -> String? = ::storytellerCoverFallback
+        assertEquals(
+            "https://storyteller.example.com/api/books/42/cover?audio",
+            fallback("https://storyteller.example.com/api/books/42/cover"),
+        )
+        assertEquals(
+            "https://storyteller.example.com/sub/api/v2/books/u-1/cover?audio",
+            fallback("https://storyteller.example.com/sub/api/v2/books/u-1/cover"),
+        )
+        assertEquals(
+            "https://storyteller.example.com/api/v2/books/u-1/cover",
+            fallback("https://storyteller.example.com/api/v2/books/u-1/cover?audio"),
+        )
+        assertEquals(
+            "https://storyteller.example.com/api/books/42/cover?h=300",
+            fallback("https://storyteller.example.com/api/books/42/cover?audio=true&h=300"),
+        )
+        assertEquals(
+            "https://storyteller.example.com/api/books/42/cover?h=300&audio",
+            fallback("https://storyteller.example.com/api/books/42/cover?h=300"),
+        )
+        assertNull(fallback("https://cdn.example.com/images/cover.jpg"))
+        assertNull(fallback("https://storyteller.example.com/api/books/42/files"))
+        assertNull(fallback("content://org.hello.reader.fileprovider/covers/42.jpg"))
     }
 }

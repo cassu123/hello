@@ -27,6 +27,7 @@ import java.io.IOException
  */
 class ServerAuthInterceptor(
     private val profileProvider: DynamicBaseUrlProvider,
+    private val currentMajorVersion: Int = InsecureHttpConsent.majorVersion(org.hello.reader.BuildConfig.VERSION_NAME),
     private val onAuthExpired: (profileId: String) -> Unit,
 ) : Interceptor {
 
@@ -57,16 +58,24 @@ class ServerAuthInterceptor(
         val original = chain.request()
         val explicitTarget = original.header(HEADER_TARGET_BASE_URL)
         val profile = if (explicitTarget == null) profileProvider.getActiveProfile() else null
+        val positionScope = original.tag(PositionSyncScope::class.java)
+        if (positionScope != null) {
+            if (profile == null || profile.id != positionScope.serverId || profile.userId != positionScope.userId) {
+                throw NoActiveServerException()
+            }
+        }
         val profileBase = profile?.let {
             it.baseUrl.toHttpUrlOrNull()
                 ?: throw IOException("Invalid base URL in active ServerProfile: ${it.baseUrl}")
         }
+        // SU9: a verified home address (if any) replaces the main address for profile requests.
+        val routeBase = profile?.let { LocalRoute.effectiveBaseUrl(it).toHttpUrlOrNull() } ?: profileBase
 
         val finalUrl = if (original.url.host == placeholderHost) {
             val base = when {
                 explicitTarget != null -> explicitTarget.toHttpUrlOrNull()
                     ?: throw IOException("Invalid target server URL: $explicitTarget")
-                profileBase != null -> profileBase
+                routeBase != null -> routeBase
                 else -> throw NoActiveServerException()
             }
             rebase(original.url, base)
@@ -81,11 +90,23 @@ class ServerAuthInterceptor(
 
         val authToken = profile?.authToken
             ?.takeIf { it.isNotBlank() }
-            ?.takeIf { profileBase != null && finalUrl.isWithinServerScope(profileBase) }
+            ?.takeIf {
+                (profileBase != null && finalUrl.isWithinServerScope(profileBase)) ||
+                    (routeBase != null && routeBase != profileBase && finalUrl.isWithinServerScope(routeBase))
+            }
             ?.takeIf { original.header(HEADER_NO_AUTH) == null }
             ?.takeIf { original.header(HEADER_AUTHORIZATION) == null }
         if (authToken != null) {
             builder.header(HEADER_AUTHORIZATION, "Bearer $authToken")
+        }
+
+        // SU8 (fail-closed): no bytes at all (health check, password, token) go to a public
+        // plain-http server until the user has consented; checked here, independent of the UI.
+        if (!InsecureHttpConsent.isAllowed(finalUrl, profile, currentMajorVersion)) {
+            if (org.hello.reader.BuildConfig.DEBUG) {
+                org.hello.reader.core.util.AppLog.w("ServerAuth", "Blocked unencrypted request to ${InsecureHttpConsent.origin(finalUrl)} (no consent)")
+            }
+            throw InsecureHttpBlockedException(InsecureHttpConsent.origin(finalUrl))
         }
 
         val response = chain.proceed(builder.build())

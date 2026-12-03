@@ -1,6 +1,10 @@
 package org.hello.reader.feature.library
 
 import android.content.Context
+import androidx.work.WorkInfo
+import androidx.work.WorkManager
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import org.hello.reader.core.download.BookDownloadWorker
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
@@ -9,6 +13,7 @@ import org.hello.reader.core.model.BookMediaType
 interface DownloadScheduler {
     fun enqueue(book: Book, requestedMediaType: BookMediaType? = null)
     fun cancel(book: Book)
+    fun observeWorkInfo(): Flow<List<WorkInfo>> = flowOf(emptyList())
 }
 
 class WorkManagerDownloadScheduler(context: Context) : DownloadScheduler {
@@ -19,4 +24,7 @@ class WorkManagerDownloadScheduler(context: Context) : DownloadScheduler {
 
     override fun cancel(book: Book) =
         BookDownloadWorker.cancel(appContext, book.serverId, book.id)
+
+    override fun observeWorkInfo(): Flow<List<WorkInfo>> =
+        WorkManager.getInstance(appContext).getWorkInfosByTagFlow(BookDownloadWorker.TAG_DOWNLOAD)
 }

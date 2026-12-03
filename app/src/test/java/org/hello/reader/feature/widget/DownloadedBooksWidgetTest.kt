@@ -480,4 +480,26 @@ class DownloadedBooksWidgetTest {
 
         job.cancel()
     }
+
+    @Test
+    fun `downloaded books widget provider info points to placeholder layout`() {
+        val infoFile = File("src/main/res/xml/downloaded_books_widget_info.xml").let {
+            if (it.exists()) it else File("app/src/main/res/xml/downloaded_books_widget_info.xml")
+        }
+        assertTrue("Widget provider info file must exist", infoFile.exists())
+        val content = infoFile.readText()
+        assertTrue(content.contains("android:initialLayout=\"@layout/widget_downloaded_books_placeholder\""))
+        assertTrue(content.contains("android:previewLayout=\"@layout/widget_downloaded_books_placeholder\""))
+
+        val layoutFile = File("src/main/res/layout/widget_downloaded_books_placeholder.xml").let {
+            if (it.exists()) it else File("app/src/main/res/layout/widget_downloaded_books_placeholder.xml")
+        }
+        assertTrue("Placeholder layout file must exist", layoutFile.exists())
+        val layoutContent = layoutFile.readText()
+        assertTrue("Root must be TextView", layoutContent.contains("<TextView"))
+        assertTrue("Must define white background", layoutContent.contains("android:background=\"@android:color/white\""))
+        assertTrue("Must define 36dp compound drawable", layoutContent.contains("android:drawableTop=\"@drawable/ic_book_widget_placeholder\""))
+        assertTrue("Must define drawable padding", layoutContent.contains("android:drawablePadding=\"8dp\""))
+        assertTrue("Must define text", layoutContent.contains("android:text=\"@string/widget_downloaded_books_name\""))
+    }
 }

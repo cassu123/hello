@@ -1,5 +1,12 @@
 package org.hello.reader.feature.library
 
+import androidx.work.WorkInfo
+import androidx.work.workDataOf
+import java.util.UUID
+import org.hello.reader.core.download.BookDownloadWorker
+import org.hello.reader.core.error.AppError
+import org.hello.reader.core.error.ErrorRecovery
+import kotlinx.coroutines.flow.MutableSharedFlow
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
@@ -129,6 +136,7 @@ class LibraryViewModelTest {
 
     private fun createViewModel(
         preferencesRepository: ReaderPreferencesRepository? = null,
+        persistenceScope: CoroutineScope? = null,
     ): LibraryViewModel {
         val key = "library_vm_${viewModelCounter++}"
         val provider = ViewModelProvider(
@@ -141,6 +149,7 @@ class LibraryViewModelTest {
                         activeProfile = vault.activeProfile,
                         downloads = scheduler,
                         preferencesRepository = preferencesRepository,
+                        persistenceScope = persistenceScope,
                     ) as T
             },
         )
@@ -536,6 +545,7 @@ class LibraryViewModelTest {
         val cancelledIds = mutableListOf<String>()
         val statusesSeenAtEnqueue = mutableListOf<DownloadStatus?>()
         var statusAtEnqueue: (String) -> DownloadStatus? = { null }
+        val workInfoFlow = MutableSharedFlow<List<WorkInfo>>(replay = 1)
 
         override fun enqueue(book: Book, requestedMediaType: org.hello.reader.core.model.BookMediaType?) {
             enqueuedIds += book.id
@@ -545,6 +555,70 @@ class LibraryViewModelTest {
         override fun cancel(book: Book) {
             cancelledIds += book.id
         }
+
+        override fun observeWorkInfo(): kotlinx.coroutines.flow.Flow<List<WorkInfo>> = workInfoFlow
+    }
+
+    @Test
+    fun `failures that already existed when the screen started are not re-announced`() = runTest {
+        val vm = createViewModel()
+        val emittedEvents = mutableListOf<DownloadErrorEvent>()
+        val job = backgroundScope.launch(testDispatcher) {
+            vm.downloadErrors.collect { emittedEvents.add(it) }
+        }
+        val old = WorkInfo(
+            UUID.randomUUID(), WorkInfo.State.FAILED, setOf(BookDownloadWorker.TAG_DOWNLOAD),
+            workDataOf(BookDownloadWorker.KEY_ERROR to BookDownloadWorker.ERROR_DISK_FULL),
+        )
+        scheduler.workInfoFlow.emit(listOf(old))
+        testDispatcher.scheduler.advanceUntilIdle()
+        scheduler.workInfoFlow.emit(listOf(old))
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(0, emittedEvents.size)
+        job.cancel()
+    }
+
+    @Test
+    fun `failed WorkInfo with DiskFull emits FREE_SPACE download error event exactly once`() = runTest {
+        val vm = createViewModel()
+        val emittedEvents = mutableListOf<DownloadErrorEvent>()
+        val job = backgroundScope.launch(testDispatcher) {
+            vm.downloadErrors.collect { emittedEvents.add(it) }
+        }
+
+        val workId = UUID.randomUUID()
+        val tags = setOf(BookDownloadWorker.TAG_DOWNLOAD, "s1", "b1")
+        val outputData = workDataOf(
+            BookDownloadWorker.KEY_BOOK_ID to "b1",
+            BookDownloadWorker.KEY_ERROR to BookDownloadWorker.ERROR_DISK_FULL,
+            BookDownloadWorker.KEY_ERROR_RECOVERY to ErrorRecovery.FREE_SPACE.name,
+        )
+        val failedWorkInfo = WorkInfo(
+            workId,
+            WorkInfo.State.FAILED,
+            tags,
+            outputData,
+        )
+
+        // The download is running when the screen starts; it then fails -> one event
+        scheduler.workInfoFlow.emit(listOf(WorkInfo(workId, WorkInfo.State.RUNNING, tags)))
+        testDispatcher.scheduler.advanceUntilIdle()
+        scheduler.workInfoFlow.emit(listOf(failedWorkInfo))
+        testDispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(1, emittedEvents.size)
+        val event = emittedEvents.single()
+        assertEquals(workId, event.workId)
+        assertEquals("b1", event.bookId)
+        assertEquals(AppError.Storage.DiskFull, event.error)
+        assertEquals(ErrorRecovery.FREE_SPACE, event.error.recovery)
+
+        // Second emission with same workId -> deduplicated, does NOT emit second event
+        scheduler.workInfoFlow.emit(listOf(failedWorkInfo))
+        testDispatcher.scheduler.advanceUntilIdle()
+        assertEquals(1, emittedEvents.size)
+
+        job.cancel()
     }
 
     @Test
@@ -720,5 +794,42 @@ class LibraryViewModelTest {
         assertTrue(state.downloadedReadaloudIds.contains("b1"))
         assertFalse(state.downloadedReadaloudIds.contains("b2"))
         assertFalse(state.downloadedReadaloudIds.contains("b3"))
+    }
+
+    @Test
+    fun `download outlives ViewModel clearance and updates per-format book_downloads row`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val entity = testBookEntity("b_bg", hasReadaloud = true, hasEbook = true)
+        bookDao.upsertBooks(listOf(entity))
+
+        val outlivingDispatcher = kotlinx.coroutines.test.StandardTestDispatcher(testScheduler)
+        val outlivingScope = CoroutineScope(SupervisorJob() + outlivingDispatcher)
+        try {
+            val vm = createViewModel(persistenceScope = outlivingScope)
+            val book = testBook("b_bg", serverId = "s1", userId = "u1", title = "Offscreen Book")
+                .copy(hasReadaloud = true)
+
+            // On a device the tap's coroutine is dispatched, not run inline: queue work on Main so
+            // leaving the screen can cancel anything still tied to viewModelScope.
+            Dispatchers.setMain(kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+            vm.download(book, BookMediaType.READALOUD)
+            // Leave the screen / clear the ViewModel before the coroutine completes.
+            viewModelStore.clear()
+            testScheduler.advanceUntilIdle()
+            Dispatchers.setMain(testDispatcher)
+
+            assertEquals(listOf("b_bg"), scheduler.enqueuedIds)
+            assertEquals(DownloadStatus.QUEUED, bookDao.getBookById("b_bg", "s1", "u1")?.downloadStatus)
+            assertEquals(
+                DownloadStatus.QUEUED,
+                downloadDao.getDownload("b_bg", "s1", "u1", BookMediaType.READALOUD)?.downloadStatus,
+            )
+
+            // Cancelling cleans up the pending per-format row as well.
+            repository.markDownloadCancelled(book)
+            assertEquals(null, downloadDao.getDownload("b_bg", "s1", "u1", BookMediaType.READALOUD))
+        } finally {
+            outlivingScope.cancel()
+        }
     }
 }

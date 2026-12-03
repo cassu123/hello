@@ -1,0 +1,91 @@
+{
+    "detectorVersion": "v2-step4",
+    "pagesPerClass": 24,
+    "seedBase": 77000,
+    "overall": {
+        "f1At50": 0.896,
+        "areaCoverage": 1.0,
+        "readingOrderAccuracy": 0.91,
+        "wrongZoomRate": 0.016
+    },
+    "byClass": {
+        "CLEAN_GRID_LIGHT": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "CLEAN_GRID_DARK": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "BANNER_AND_ASYMMETRIC": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "DARK_ART_ON_DARK_GUTTER": {
+            "f1At50": 0.087,
+            "areaCoverage": 0.995,
+            "readingOrderAccuracy": 0.125,
+            "wrongZoomRate": 0.083
+        },
+        "BALLOON_CROSSING_GUTTER": {
+            "f1At50": 0.973,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.083
+        },
+        "FRAMED_WHITE_SKY": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "STAGGERED_AND_INSET": {
+            "f1At50": 0.917,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "BORDERLESS_AND_SLANTED": {
+            "f1At50": 0.714,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 0.75,
+            "wrongZoomRate": 0.0
+        },
+        "NOISY_AND_SKEWED": {
+            "f1At50": 0.963,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 0.958,
+            "wrongZoomRate": 0.042
+        },
+        "SPLASH_AND_SPREAD": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "MANGA_RTL": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "FULL_BLEED_MULTI_PANEL": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        },
+        "TEXT_ONLY_PAGE": {
+            "f1At50": 1.0,
+            "areaCoverage": 1.0,
+            "readingOrderAccuracy": 1.0,
+            "wrongZoomRate": 0.0
+        }
+    }
+}

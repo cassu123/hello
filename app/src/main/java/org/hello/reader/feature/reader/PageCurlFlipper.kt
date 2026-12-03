@@ -60,6 +60,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -109,11 +110,13 @@ class PageCurlState(
         currentSpreadIndex: Int,
         totalHeight: Float,
         leafWidth: Float,
+        isRtl: Boolean = false,
     ): Boolean {
         if (abs(dragDelta.x) < 0.5f) return false
-        val fwd = dragDelta.x < 0f // Dragging to the left -> forward; dragging to the right -> backward
-        if (fwd && currentSpreadIndex >= spreadCount - 1) return false
-        if (!fwd && currentSpreadIndex <= 0) return false
+        val fwd = dragDelta.x < 0f // Physical right-to-left leaf motion
+        val logicalDelta = resolvePageTurnDelta(if (fwd) 1 else -1, isRtl)
+        if (logicalDelta > 0 && currentSpreadIndex >= spreadCount - 1) return false
+        if (logicalDelta < 0 && currentSpreadIndex <= 0) return false
 
         isForward = fwd
         activeCorner = when {
@@ -133,7 +136,7 @@ class PageCurlState(
         val initialY = if (activeCorner.isBottomSide) totalHeight else 0f
         val deltaX = if (!fwd && !isDualPage) dragDelta.x * 2f else dragDelta.x
         touchPos = Offset(initialX + deltaX, initialY + dragDelta.y)
-        pendingTargetSpread = if (fwd) currentSpreadIndex + 1 else currentSpreadIndex - 1
+        pendingTargetSpread = currentSpreadIndex + logicalDelta
         isCurling = true
         return true
     }
@@ -162,14 +165,21 @@ class PageCurlState(
 
     /**
      * Determines whether the current drag progress and velocity completes the turn.
+     *
+     * In single-page mode (`!isDualPage`), `CurlGeometry.compute` spans `2 * leafWidth` (`[-leafWidth, +leafWidth]`):
+     * - Left-to-right (`!isForward`) scales drag delta by `2x`, so `turnAmount = 1f - progress >= 0.40f`
+     *   corresponds to dragging 40% of the screen width.
+     * - Right-to-left (`isForward`) tracks the lifted corner 1:1 (`1x`), so dragging 40% of the screen
+     *   width corresponds to `progress >= 0.20f` (half of the `2 * leafWidth` fold span).
      */
     fun shouldCompleteTurn(progress: Float, velocityX: Float): Boolean {
         if (!isDualPage && !isForward) {
             val turnAmount = 1f - progress
             return (turnAmount >= 0.40f && velocityX >= 0f) || velocityX > 600f
         }
+        val forwardThreshold = if (isDualPage) 0.40f else 0.20f
         return if (isForward) {
-            (progress >= 0.40f && velocityX <= 0f) || velocityX < -600f
+            (progress >= forwardThreshold && velocityX <= 0f) || velocityX < -600f
         } else {
             (progress >= 0.40f && velocityX >= 0f) || velocityX > 600f
         }
@@ -232,6 +242,15 @@ fun PageCurlFlipper(
     onTurnInitiated: () -> Unit = {},
     /** True from the start of a turn until the pager lands on its spread (or the turn is cancelled). */
     onCurlingChanged: (Boolean) -> Unit = {},
+    comicZoomState: ComicZoomState? = null,
+    isRtlComic: Boolean = false,
+    isColorEInk: Boolean = false,
+    inlineMaxImageHeightPx: Float? = null,
+    isGuidedComicMode: Boolean = false,
+    consumeEnterFromEndFor: ((spreadIndex: Int) -> Boolean)? = null,
+    onPrepareGuidedTarget: ((targetSpread: Int, fromEnd: Boolean) -> Unit)? = null,
+    zoomStateProvider: ((spreadIndex: Int) -> ComicZoomState)? = null,
+    onGuidedSwipe: ((direction: Int) -> Unit)? = null,
 ) {
     val state = rememberPageCurlState(spreadCount, isDualPage)
     val scope = rememberCoroutineScope()
@@ -281,9 +300,18 @@ fun PageCurlFlipper(
         val leafWidth = if (isDualPage) totalWidth / 2f else totalWidth
         val leafSize = Size(leafWidth, totalHeight)
 
+        val activeZoom = zoomStateProvider?.invoke(currentSpreadIndex) ?: comicZoomState
+
         // Hardware keys (volume buttons or D-pad)
-        LaunchedEffect(hardwareKeyEvents, currentSpreadIndex, spreadCount, leafSize) {
+        LaunchedEffect(hardwareKeyEvents, currentSpreadIndex, spreadCount, leafSize, activeZoom, isRtlComic, isGuidedComicMode) {
             hardwareKeyEvents.collect { delta ->
+                if (!isDualPage &&
+                    activeZoom != null &&
+                    activeZoom.isPanelStepActive &&
+                    activeZoom.stepPanel(delta, isRtl = isRtlComic)
+                ) {
+                    return@collect
+                }
                 if (state.isCurling) return@collect
                 val target = (currentSpreadIndex + delta).coerceIn(0, spreadCount - 1)
                 if (target != currentSpreadIndex) {
@@ -292,7 +320,10 @@ fun PageCurlFlipper(
                         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                     } catch (_: Exception) {}
                     onClearResumeHighlight()
-                    val isFwd = delta > 0
+                    if (isGuidedComicMode) {
+                        onPrepareGuidedTarget?.invoke(target, delta < 0)
+                    }
+                    val isFwd = resolvePageTurnDelta(delta, isRtlComic) > 0
                     state.isForward = isFwd
                     state.activeCorner = when {
                         isFwd -> CurlCorner.BOTTOM_RIGHT
@@ -319,7 +350,7 @@ fun PageCurlFlipper(
         var flipperOrigin by remember { mutableStateOf(Offset.Zero) }
         var flipperWidth by remember { mutableFloatStateOf(0f) }
 
-        val pageGestures = remember(gestures, currentSpreadIndex, spreadCount, isDualPage, leafSize) {
+        val pageGestures = remember(gestures, currentSpreadIndex, spreadCount, isDualPage, leafSize, activeZoom, isRtlComic, isGuidedComicMode) {
             object : ReaderTextGestures by gestures {
                 override fun onTap(positionInWindow: Offset) {
                     val zone = pageTurnZone(positionInWindow.x - flipperOrigin.x, flipperWidth)
@@ -327,14 +358,26 @@ fun PageCurlFlipper(
                         gestures.onTap(positionInWindow)
                         return
                     }
+                    val turnDelta = resolvePageTurnDelta(zone, isRtlComic)
+                    if (!isDualPage && activeZoom != null && activeZoom.isPanelStepActive) {
+                        if (activeZoom.stepPanel(turnDelta, isRtl = isRtlComic)) {
+                            try {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } catch (_: Exception) {}
+                            return
+                        }
+                    }
                     if (state.isCurling) return
-                    val target = (currentSpreadIndex + zone).coerceIn(0, spreadCount - 1)
+                    val target = (currentSpreadIndex + turnDelta).coerceIn(0, spreadCount - 1)
                     if (target != currentSpreadIndex) {
                         onTurnInitiated()
                         try {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                         } catch (_: Exception) {}
                         onClearResumeHighlight()
+                        if (isGuidedComicMode) {
+                            onPrepareGuidedTarget?.invoke(target, turnDelta < 0)
+                        }
                         val isFwd = zone > 0
                         state.isForward = isFwd
                         state.activeCorner = when {
@@ -361,37 +404,58 @@ fun PageCurlFlipper(
 
         // Detect drag gestures on the container so child long-press text selection takes precedence
         val velocityTracker = remember { VelocityTracker() }
+        val isSinglePageZoomed = !isDualPage && activeZoom?.isPanelStepActive == true
+        var releaseJob by remember { mutableStateOf<Job?>(null) }
+        var pendingCommitTarget by remember { mutableStateOf<Int?>(null) }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(currentSpreadIndex, spreadCount, currentDecorations.selection != null, leafSize) {
-                    if (currentDecorations.selection != null) return@pointerInput
+                .pointerInput(currentSpreadIndex, spreadCount, currentDecorations.selection != null, leafSize, isSinglePageZoomed, isRtlComic) {
+                    if (currentDecorations.selection != null || isSinglePageZoomed) return@pointerInput
                     var dragActive = false
                     var downPos = Offset.Zero
+                    var pendingDragDelta = Offset.Zero
 
                     detectDragGestures(
                         onDragStart = { pos ->
+                            if (releaseJob?.isActive == true) {
+                                releaseJob?.cancel()
+                                releaseJob = null
+                                val toCommit = pendingCommitTarget
+                                pendingCommitTarget = null
+                                state.pendingTargetSpread = null
+                                state.isCurling = false
+                                if (toCommit != null && toCommit != currentSpreadIndex) {
+                                    onTurnInitiated()
+                                    onSpreadChanged(toCommit)
+                                }
+                            }
                             velocityTracker.resetTracking()
                             downPos = pos
+                            pendingDragDelta = Offset.Zero
                             dragActive = false
                         },
                         onDrag = { change, dragAmount ->
+                            // Always consume once a drag has passed touch slop so inner tap detectors never fire on release.
+                            change.consume()
                             if (!dragActive) {
+                                velocityTracker.addPosition(change.previousUptimeMillis, change.previousPosition)
+                                velocityTracker.addPosition(change.uptimeMillis, change.position)
+                                pendingDragDelta += dragAmount
                                 if (state.onDragStarted(
                                         downPos = downPos,
-                                        dragDelta = dragAmount,
+                                        dragDelta = pendingDragDelta,
                                         currentSpreadIndex = currentSpreadIndex,
                                         totalHeight = totalHeight,
                                         leafWidth = leafWidth,
+                                        isRtl = isRtlComic,
                                     )
                                 ) {
                                     dragActive = true
                                     onClearResumeHighlight()
-                                    change.consume()
                                 }
                             } else {
-                                change.consume()
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 state.onDragDelta(dragAmount, leafWidth, totalHeight)
                             }
@@ -413,8 +477,14 @@ fun PageCurlFlipper(
                             }
                             val targetY = if (state.activeCorner.isBottomSide) totalHeight else 0f
                             val targetSpread = state.pendingTargetSpread
+                            pendingCommitTarget = if (completesTurn && targetSpread != null && targetSpread != currentSpreadIndex) {
+                                targetSpread
+                            } else {
+                                null
+                            }
 
-                            scope.launch {
+                            releaseJob?.cancel()
+                            releaseJob = scope.launch {
                                 try {
                                     state.animatingOffset.snapTo(state.touchPos)
                                     state.animatingOffset.animateTo(
@@ -423,11 +493,13 @@ fun PageCurlFlipper(
                                     ) {
                                         state.touchPos = value
                                     }
-                                    if (completesTurn && targetSpread != null && targetSpread != currentSpreadIndex) {
+                                    val committed = pendingCommitTarget
+                                    pendingCommitTarget = null
+                                    if (committed != null && committed != currentSpreadIndex) {
                                         onTurnInitiated()
                                         state.pendingTargetSpread = null
                                         state.isCurling = false
-                                        onSpreadChanged(targetSpread)
+                                        onSpreadChanged(committed)
                                     } else {
                                         state.pendingTargetSpread = null
                                         state.isCurling = false
@@ -437,6 +509,7 @@ fun PageCurlFlipper(
                                     state.isCurling = false
                                 } finally {
                                     if (!completesTurn || targetSpread == null || targetSpread == currentSpreadIndex) {
+                                        pendingCommitTarget = null
                                         state.pendingTargetSpread = null
                                         state.isCurling = false
                                     }
@@ -446,13 +519,15 @@ fun PageCurlFlipper(
                         onDragCancel = {
                             if (!dragActive) return@detectDragGestures
                             dragActive = false
+                            pendingCommitTarget = null
                             val targetX = when {
                                 state.isForward -> leafWidth
                                 !isDualPage -> -leafWidth
                                 else -> 0f
                             }
                             val targetY = if (state.activeCorner.isBottomSide) totalHeight else 0f
-                            scope.launch {
+                            releaseJob?.cancel()
+                            releaseJob = scope.launch {
                                 try {
                                     state.animatingOffset.snapTo(state.touchPos)
                                     state.animatingOffset.animateTo(
@@ -501,6 +576,12 @@ fun PageCurlFlipper(
                         gutterDp = gutterDp,
                         backgroundColor = backgroundColor,
                         foldable = foldable,
+                        comicZoomState = zoomStateProvider?.invoke(currentSpreadIndex - 1),
+                        isColorEInk = isColorEInk,
+                        isRtlComic = isRtlComic,
+                        inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                        isGuidedComicMode = isGuidedComicMode,
+                        consumeEnterFromEnd = { false },
                     )
                 }
             }
@@ -535,6 +616,12 @@ fun PageCurlFlipper(
                         gutterDp = gutterDp,
                         backgroundColor = backgroundColor,
                         foldable = foldable,
+                        comicZoomState = zoomStateProvider?.invoke(currentSpreadIndex + 1),
+                        isColorEInk = isColorEInk,
+                        isRtlComic = isRtlComic,
+                        inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                        isGuidedComicMode = isGuidedComicMode,
+                        consumeEnterFromEnd = { false },
                     )
                 }
             }
@@ -574,6 +661,13 @@ fun PageCurlFlipper(
                     gutterDp = gutterDp,
                     backgroundColor = backgroundColor,
                     foldable = foldable,
+                    comicZoomState = activeZoom,
+                    isColorEInk = isColorEInk,
+                    isRtlComic = isRtlComic,
+                    inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                    isGuidedComicMode = isGuidedComicMode,
+                    consumeEnterFromEnd = { consumeEnterFromEndFor?.invoke(currentSpreadIndex) == true },
+                    onGuidedSwipe = onGuidedSwipe,
                 )
             }
 
@@ -587,8 +681,8 @@ fun PageCurlFlipper(
                                 state = state,
                                 currentSpreadIndex = currentSpreadIndex,
                                 currentLayer = currentSpreadLayer,
-                                nextLayer = nextSpreadLayer,
-                                prevLayer = prevSpreadLayer,
+                                nextLayer = if (isRtlComic) prevSpreadLayer else nextSpreadLayer,
+                                prevLayer = if (isRtlComic) nextSpreadLayer else prevSpreadLayer,
                                 pageSize = leafSize,
                                 totalWidth = totalWidth,
                                 totalHeight = totalHeight,
@@ -1006,37 +1100,49 @@ private fun SpreadItemContent(
     gutterDp: Dp,
     backgroundColor: Color,
     foldable: FoldableLayoutInfo,
+    comicZoomState: ComicZoomState? = null,
+    isColorEInk: Boolean = false,
+    isRtlComic: Boolean = false,
+    inlineMaxImageHeightPx: Float? = null,
+    isGuidedComicMode: Boolean = false,
+    consumeEnterFromEnd: () -> Boolean = { false },
+    onGuidedSwipe: ((direction: Int) -> Unit)? = null,
 ) {
     var pageOrigin by remember { mutableStateOf(Offset.Zero) }
+    val isDarkPage = backgroundColor.luminance() < 0.4f
 
     if (isDualPage) {
-        val leftPageIndex = spreadIndex * 2
-        val rightPageIndex = spreadIndex * 2 + 1
+        val (leftPageIndex, rightPageIndex) = dualSpreadPageIndices(spreadIndex, isRtlComic)
         val leftPage = current.getOrNull(leftPageIndex)
         val rightPage = current.getOrNull(rightPageIndex)
+        val isComicSpread = leftPage?.isFullPageImagePage == true || rightPage?.isFullPageImagePage == true
+        val effectiveOuterMargin = if (isComicSpread) 4.dp else with(density) { (effectiveMarginPx - blockPaddingPx).toDp() }
+        val effectiveGutter = if (isComicSpread && !foldable.isBookPosture) 0.dp else gutterDp
+        val effectiveTopPad = if (isComicSpread) 4.dp else PageTopPadding
+        val effectiveBottomPad = if (isComicSpread) 28.dp else PageBottomPadding
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(backgroundColor)
         ) {
-            SpreadCreaseSpine(
-                foldable = foldable,
-                gutterDp = gutterDp,
-                isDark = backgroundColor.luminance() < 0.5f,
-                isEInk = isEInk,
-                modifier = Modifier.fillMaxSize(),
-            )
+            if (!isComicSpread) {
+                SpreadCreaseSpine(
+                    foldable = foldable,
+                    gutterDp = gutterDp,
+                    isDark = backgroundColor.luminance() < 0.5f,
+                    isEInk = isEInk,
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
 
             Row(
                 modifier = Modifier
                     .fillMaxSize()
                     .onGloballyPositioned { pageOrigin = it.positionInWindow() }
                     .pointerInput(pageGestures) { detectTapGestures { pageGestures.onTap(it + pageOrigin) } }
-                    .padding(
-                        horizontal = with(density) { (effectiveMarginPx - blockPaddingPx).toDp() },
-                    )
-                    .padding(top = PageTopPadding, bottom = PageBottomPadding),
+                    .padding(horizontal = effectiveOuterMargin)
+                    .padding(top = effectiveTopPad, bottom = effectiveBottomPad),
                 verticalAlignment = Alignment.Top,
             ) {
                 Box(
@@ -1045,6 +1151,7 @@ private fun SpreadItemContent(
                         .fillMaxHeight()
                 ) {
                     if (leftPage != null) {
+                        val leftZoom = remember(spreadIndex, "left") { ComicZoomState() }
                         PageContent(
                             page = leftPage,
                             decorations = decorations,
@@ -1056,20 +1163,29 @@ private fun SpreadItemContent(
                             density = density,
                             resumedElementId = resumedElementId,
                             isEInk = isEInk,
+                            isColorEInk = isColorEInk,
+                            isDarkPage = isDarkPage,
+                            comicZoomState = leftZoom,
+                            isRtlComic = isRtlComic,
+                            imageAlignment = if (leftPage.isFullPageImagePage) Alignment.CenterEnd else Alignment.Center,
+                            inlineMaxImageHeightPx = inlineMaxImageHeightPx,
                         )
                     }
                 }
-                Spacer(
-                    Modifier
-                        .width(gutterDp)
-                        .fillMaxHeight()
-                )
+                if (effectiveGutter > 0.dp) {
+                    Spacer(
+                        Modifier
+                            .width(effectiveGutter)
+                            .fillMaxHeight()
+                    )
+                }
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
                 ) {
                     if (rightPage != null) {
+                        val rightZoom = remember(spreadIndex, "right") { ComicZoomState() }
                         PageContent(
                             page = rightPage,
                             decorations = decorations,
@@ -1081,6 +1197,12 @@ private fun SpreadItemContent(
                             density = density,
                             resumedElementId = resumedElementId,
                             isEInk = isEInk,
+                            isColorEInk = isColorEInk,
+                            isDarkPage = isDarkPage,
+                            comicZoomState = rightZoom,
+                            isRtlComic = isRtlComic,
+                            imageAlignment = if (rightPage.isFullPageImagePage) Alignment.CenterStart else Alignment.Center,
+                            inlineMaxImageHeightPx = inlineMaxImageHeightPx,
                         )
                     }
                 }
@@ -1088,16 +1210,20 @@ private fun SpreadItemContent(
         }
     } else {
         val page = current.getOrNull(spreadIndex)
+        val isFullComic = page?.isFullPageImagePage == true
+        val effectiveHorizontalPad = if (isFullComic) 0.dp else with(density) { (effectiveMarginPx - blockPaddingPx).toDp() }
+        val effectiveTopPad = if (isFullComic) 4.dp else PageTopPadding
+        val effectiveBottomPad = if (isFullComic) 28.dp else PageBottomPadding
+        val singleZoom = comicZoomState ?: remember(spreadIndex) { ComicZoomState() }
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(backgroundColor)
                 .onGloballyPositioned { pageOrigin = it.positionInWindow() }
                 .pointerInput(pageGestures) { detectTapGestures { pageGestures.onTap(it + pageOrigin) } }
-                .padding(
-                    horizontal = with(density) { (effectiveMarginPx - blockPaddingPx).toDp() },
-                )
-                .padding(top = PageTopPadding, bottom = PageBottomPadding),
+                .padding(horizontal = effectiveHorizontalPad)
+                .padding(top = effectiveTopPad, bottom = effectiveBottomPad),
             verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(
                 with(density) { paragraphSpacingPx.toDp() }
             ),
@@ -1114,6 +1240,16 @@ private fun SpreadItemContent(
                     density = density,
                     resumedElementId = resumedElementId,
                     isEInk = isEInk,
+                    isColorEInk = isColorEInk,
+                    isDarkPage = isDarkPage,
+                    comicZoomState = singleZoom,
+                    isRtlComic = isRtlComic,
+                    imageAlignment = Alignment.Center,
+                    inlineMaxImageHeightPx = inlineMaxImageHeightPx,
+                    isGuidedComicMode = isGuidedComicMode,
+                    consumeEnterFromEnd = consumeEnterFromEnd,
+                    onGuidedSwipe = onGuidedSwipe,
+                    showInternalZoomPill = !isGuidedComicMode,
                 )
             }
         }

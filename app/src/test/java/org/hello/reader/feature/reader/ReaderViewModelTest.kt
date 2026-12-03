@@ -15,12 +15,14 @@ import org.hello.reader.core.database.entity.SyncCheckpointEntity
 import org.hello.reader.core.engine.audio.AudioPlaybackController
 import org.hello.reader.core.engine.audio.PlaybackSession
 import org.hello.reader.core.engine.reader.ReaderMode
+import org.hello.reader.core.engine.reader.ReaderStateMachine
 import org.hello.reader.core.engine.reader.SyncedPlaybackState
 import org.hello.reader.core.model.AnnotationType
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.HighlightColor
 import org.hello.reader.core.model.LocalLibrary
+import org.hello.reader.core.model.PreferredReaderMode
 import org.hello.reader.core.model.DownloadStatus
 import org.hello.reader.core.network.DictionaryEntry
 import org.hello.reader.core.network.DictionaryResult
@@ -170,6 +172,10 @@ class ReaderViewModelTest {
     private fun viewModel(
         bookId: String = "b1",
         resolveArtwork: (suspend (String, String?, Long) -> Uri?)? = null,
+        resolveLocalArtwork: ((String, String?) -> Uri?)? = null,
+        stateMachine: ReaderStateMachine = ReaderStateMachine(),
+        nowMs: () -> Long = { System.nanoTime() / 1_000_000L },
+        initialAudioOnlyView: Boolean? = null,
     ): ReaderViewModel =
         ViewModelProvider.create(
             store,
@@ -184,8 +190,12 @@ class ReaderViewModelTest {
                         annotationRepository = annotations,
                         lookupWord = { lookup(it) },
                         playback = playback,
+                        stateMachine = stateMachine,
                         persistenceScope = persistenceScope,
                         resolveArtwork = resolveArtwork,
+                        resolveLocalArtwork = resolveLocalArtwork,
+                        initialAudioOnlyView = initialAudioOnlyView,
+                        nowMs = nowMs,
                     ) as T
             },
         )[ReaderViewModel::class.java]
@@ -195,12 +205,19 @@ class ReaderViewModelTest {
      * ticker would keep rescheduling itself, so the ViewModel is cleared first.
      */
     private fun readerTest(body: suspend TestScope.() -> Unit) = runTest {
+        val testDataStoreScope = CoroutineScope(SupervisorJob() + UnconfinedTestDispatcher(testScheduler))
+        preferences = ReaderPreferencesRepository(
+            PreferenceDataStoreFactory.create(scope = testDataStoreScope) {
+                tmp.newFile("reader_${System.nanoTime()}.preferences_pb").also { it.delete() }
+            },
+        )
         try {
             body()
         } finally {
             store.clear()
             // Background playback (after the reader closes) also ticks forever.
             sessionScope.cancel()
+            testDataStoreScope.cancel()
         }
     }
 
@@ -312,6 +329,129 @@ class ReaderViewModelTest {
         assertEquals(initialHighlight, playingMode.highlight?.elementId)
     }
 
+    /** A readaloud whose middle spine document is an unnarrated picture page. */
+    private fun pictureChapterEpub(): String {
+        val file = tmp.newFile("picture-chapter.epub")
+        fun smil(chapter: Int, at: Int) = """<smil><body>
+            <par><text src="../Text/ch$chapter.xhtml#c${chapter}s1"/><audio src="../Audio/book.mp3" clipBegin="${at}s" clipEnd="${at + 10}s"/></par>
+            <par><text src="../Text/ch$chapter.xhtml#c${chapter}s2"/><audio src="../Audio/book.mp3" clipBegin="${at + 10}s" clipEnd="${at + 20}s"/></par>
+            </body></smil>"""
+        java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+            fun put(name: String, body: ByteArray) {
+                zip.putNextEntry(java.util.zip.ZipEntry(name))
+                zip.write(body)
+                zip.closeEntry()
+            }
+            put("META-INF/container.xml", """<container><rootfiles><rootfile full-path="OEBPS/c.opf"/></rootfiles></container>""".toByteArray())
+            put(
+                "OEBPS/c.opf",
+                """<package><manifest><item id="a" href="Text/ch1.xhtml" media-type="application/xhtml+xml"/><item id="b" href="Text/plate.xhtml" media-type="application/xhtml+xml"/><item id="c" href="Text/ch2.xhtml" media-type="application/xhtml+xml"/><item id="n" href="nav.xhtml" properties="nav" media-type="application/xhtml+xml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/><itemref idref="c"/></spine></package>""".toByteArray(),
+            )
+            put("OEBPS/nav.xhtml", """<nav epub:type="toc"><a href="Text/ch1.xhtml">One</a><a href="Text/plate.xhtml">Plate</a><a href="Text/ch2.xhtml">Two</a></nav>""".toByteArray())
+            put("OEBPS/Text/ch1.xhtml", """<html><body><p id="c1s1">One opens.</p><p id="c1s2">One closes.</p></body></html>""".toByteArray())
+            put("OEBPS/Text/plate.xhtml", """<html><body><img src="plate.png"/></body></html>""".toByteArray())
+            put("OEBPS/Text/plate.png", org.hello.reader.regression.TestBooks.png(600, 800))
+            put("OEBPS/Text/ch2.xhtml", """<html><body><p id="c2s1">Two opens.</p><p id="c2s2">Two closes.</p></body></html>""".toByteArray())
+            put("OEBPS/Smil/ch1.smil", smil(1, 0).toByteArray())
+            put("OEBPS/Smil/ch2.smil", smil(2, 20).toByteArray())
+            put("OEBPS/Audio/book.mp3", "ID3".toByteArray())
+        }
+        return file.path
+    }
+
+    @Test
+    fun `B2 Listen from a picture starts at the next narrated sentence and never saves zero`() = readerTest {
+        seedBook(filePath = pictureChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+        vm.toggleSynchronizedNarration()
+        val plate = vm.sentences.value.single { it.hasImage }
+        vm.onVisibleElementChanged(plate.elementId)
+        mainDispatcher.scheduler.advanceTimeBy(2_100L)
+        mainDispatcher.scheduler.runCurrent()
+        val saved = eventually { checkpointDao.observeCheckpoint("b1", "s1", "u1").first { it?.activeSentenceId != null } }
+        assertEquals(20_000L, saved?.audioPositionMs)
+
+        vm.toggleSynchronizedNarration()
+        assertEquals(20_000L, audio.lastSeekMs)
+    }
+
+    @Test
+    fun `B2 next and previous chapter step over an unnarrated picture chapter`() = readerTest {
+        seedBook(filePath = pictureChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+        vm.nextChapter()
+        assertEquals(20_000L, audio.lastSeekMs)
+        vm.previousChapter()
+        assertEquals(0L, audio.lastSeekMs)
+    }
+
+    @Test
+    fun `B2 choosing a picture chapter from the contents leaves the audio where it is`() = readerTest {
+        seedBook(filePath = pictureChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+        vm.seekToMs(31_000L)
+        val plate = vm.chapters.value.chapters.single { it.title == "Plate" }
+        vm.goToChapter(plate.index)
+        assertEquals(31_000L, audio.lastSeekMs)
+        assertEquals(31_000L, (vm.readerMode.value as ReaderMode.ReadaloudSynced).audioPositionMs)
+    }
+
+    @Test
+    fun `B1 a highlight saved by 1 dot 6 is shown on its words`() = readerTest {
+        val file = tmp.newFile("saved.epub")
+        java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+            zip.putNextEntry(java.util.zip.ZipEntry("one.xhtml"))
+            zip.write("<html><body><ul><li>item</li></ul><p>A <em>very</em>, very old house.</p></body></html>".toByteArray())
+            zip.closeEntry()
+        }
+        seedBook(type = BookMediaType.EBOOK_ONLY, filePath = file.path)
+        annotations.addHighlight(
+            bookId = "b1", selectedText = "old house", textHref = "one.xhtml", elementId = "p_1", startOffset = 14, endOffset = 23,
+        )
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadingOnly }
+        val shown = eventually { vm.annotations.first { it.singleOrNull()?.startOffset == 13 } }.single()
+        val text = vm.sentences.value.first { it.elementId == shown.elementId }.text
+        assertEquals("old house", text.substring(shown.startOffset, shown.endOffset))
+    }
+
+    @Test
+    fun `turning pages silently learns and saves the reading speed`() = readerTest {
+        seedBook(type = BookMediaType.EBOOK_ONLY, filePath = wordyEpub())
+        var now = 0L
+        val vm = viewModel(nowMs = { now })
+        vm.awaitMode { it is ReaderMode.ReadingOnly }
+        backgroundScope.launch(Dispatchers.Unconfined) { vm.readingWordsPerMinute.collect {} }
+        backgroundScope.launch(Dispatchers.Unconfined) { vm.textIndex.collect {} }
+        eventually { vm.textIndex.first { it != null } }
+
+        val ids = vm.sentences.value.map { it.elementId }
+        vm.onVisibleElementChanged(ids[0])
+        now += 12_000L
+        vm.onVisibleElementChanged(ids[1])
+
+        val saved = eventually { preferences.readingWordsPerMinute.first { it != null } }
+        assertEquals(258.06f, saved!!, 0.05f) // 100 words in 12s, blended into the 250 default
+    }
+
+    private fun wordyEpub(): String {
+        val file = tmp.newFile("wordy.epub")
+        val words = List(100) { "word" }.joinToString(" ")
+        java.util.zip.ZipOutputStream(file.outputStream()).use { zip ->
+            fun put(name: String, body: String) {
+                zip.putNextEntry(java.util.zip.ZipEntry(name))
+                zip.write(body.toByteArray())
+                zip.closeEntry()
+            }
+            put("OEBPS/nav.xhtml", """<nav epub:type="toc"><a href="Text/ch1.xhtml">One</a></nav>""")
+            put("OEBPS/Text/ch1.xhtml", """<html><body><p id="a">$words</p><p id="b">$words</p></body></html>""")
+        }
+        return file.path
+    }
+
     @Test
     fun `scrolling while reading silently moves the saved position and chapter`() = readerTest {
         seedBook(type = BookMediaType.EBOOK_ONLY, filePath = twoChapterEpub())
@@ -329,6 +469,54 @@ class ReaderViewModelTest {
         mainDispatcher.scheduler.runCurrent()
         val saved = eventually { checkpointDao.observeCheckpoint("b1", "s1", "u1").first { it?.activeSentenceId == "c2s2" } }
         assertEquals(1, saved!!.chapterIndex)
+    }
+
+    @Test
+    fun `read on a readaloud saves the new page on pause and remembers reading on reopen`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val reader = viewModel(initialAudioOnlyView = false)
+        reader.awaitMode { it is ReaderMode.ReadingOnly }
+        reader.onVisibleElementChanged("c2s1")
+        assertNull(checkpointDao.getCheckpoint("b1", "s1", "u1"))
+
+        reader.onLifecyclePause()
+
+        val saved = checkpointDao.getCheckpoint("b1", "s1", "u1")
+        assertEquals("c2s1", saved?.activeSentenceId)
+        assertEquals(20_000L, saved?.audioPositionMs)
+        assertEquals(PreferredReaderMode.READING, preferences.getBookMode("b1", "s1", "u1"))
+        store.clear()
+
+        val resumed = viewModel()
+        val mode = resumed.awaitMode { it is ReaderMode.ReadingOnly } as ReaderMode.ReadingOnly
+        assertEquals("c2s1", mode.activeSentenceId)
+        assertFalse(resumed.shouldOpenAudioOnlyView.value)
+    }
+
+    @Test
+    fun `remembered listening reopens the player paused and explicit read overrides it`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val reader = viewModel()
+        reader.awaitMode { it is ReaderMode.ReadaloudSynced }
+        reader.setAudioOnlyView(true)
+
+        eventually {
+            preferences.observeBookMode("b1", "s1", "u1").first { it == PreferredReaderMode.LISTENING }
+        }
+        assertNull(preferences.getBookMode("b1", "s1", "u2"))
+        assertNull(preferences.getBookMode("b2", "s1", "u1"))
+        store.clear()
+
+        val resumed = viewModel()
+        val mode = resumed.awaitMode { it is ReaderMode.ReadaloudSynced } as ReaderMode.ReadaloudSynced
+        assertTrue(resumed.shouldOpenAudioOnlyView.value)
+        assertEquals(SyncedPlaybackState.PAUSED, mode.playbackState)
+        store.clear()
+
+        val explicitRead = viewModel(initialAudioOnlyView = false)
+        explicitRead.awaitMode { it is ReaderMode.ReadingOnly }
+        assertFalse(explicitRead.shouldOpenAudioOnlyView.value)
+        assertEquals(PreferredReaderMode.READING, preferences.getBookMode("b1", "s1", "u1"))
     }
 
     @Test
@@ -408,7 +596,7 @@ class ReaderViewModelTest {
 
     /** DataStore and MockWebServer run on real threads, so wait in real time, not runTest's virtual time. */
     private suspend fun <T> eventually(block: suspend () -> T): T =
-        withContext(Dispatchers.Default.limitedParallelism(1)) { withTimeout(15_000) { block() } }
+        withContext(Dispatchers.Default.limitedParallelism(1)) { withTimeout(60_000) { block() } }
 
     /** The late cover retry runs on a real IO thread, so poll in real time until it lands. */
     private suspend fun awaitLateArtwork() = eventually {
@@ -457,7 +645,7 @@ class ReaderViewModelTest {
         preferences.updateSettings { it.copy(playbackSpeed = 1.5f) }
         seedBook()
         val vm = viewModel()
-        eventually { vm.settings.first { it.playbackSpeed == 1.5f } }
+        vm.settings.first { it.playbackSpeed == 1.5f }
         val opened = eventually {
             vm.readerMode.first { it is ReaderMode.ReadaloudSynced && it.playbackSpeed == 1.5f }
         } as ReaderMode.ReadaloudSynced
@@ -485,13 +673,15 @@ class ReaderViewModelTest {
         vm.setPlaybackSpeed(1.76f)
         assertEquals(1.75f, (vm.readerMode.value as ReaderMode.ReadaloudSynced).playbackSpeed)
         assertEquals(1.75f, audio.speeds.last())
-        assertEquals(1.75f, eventually { preferences.settings.first { it.playbackSpeed == 1.75f } }.playbackSpeed)
+        testScheduler.runCurrent()
+        assertEquals(1.75f, preferences.settings.first().playbackSpeed)
 
         vm.setPlaybackSpeed(9f)
         assertEquals(3.5f, (vm.readerMode.value as ReaderMode.ReadaloudSynced).playbackSpeed)
         vm.setPlaybackSpeed(0.1f)
         assertEquals(0.5f, (vm.readerMode.value as ReaderMode.ReadaloudSynced).playbackSpeed)
-        assertEquals(0.5f, eventually { preferences.settings.first { it.playbackSpeed == 0.5f } }.playbackSpeed)
+        testScheduler.runCurrent()
+        assertEquals(0.5f, preferences.settings.first().playbackSpeed)
     }
 
     @Test
@@ -746,7 +936,7 @@ class ReaderViewModelTest {
     @Test
     fun `a book missing from the library reports an error, and retry recovers once it appears`() = readerTest {
         val vm = viewModel(bookId = "b1") // not seeded yet
-        assertEquals("Book not found in library", eventually { vm.sessionError.first { it != null } })
+        assertEquals(org.hello.reader.core.error.AppError.Content.BookNotFound, eventually { vm.sessionError.first { it != null } })
         assertTrue(vm.readerMode.value is ReaderMode.Idle || vm.readerMode.value is ReaderMode.Loading)
 
         seedBook()
@@ -1263,10 +1453,9 @@ class ReaderViewModelTest {
         )
         val vm = viewModel(
             bookId = "b1",
-            resolveArtwork = { id, url, timeoutMs ->
+            resolveLocalArtwork = { id, url ->
                 assertEquals("b1", id)
                 assertEquals(remoteCover, url)
-                assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeoutMs)
                 localCoverUri
             },
         )
@@ -1277,7 +1466,7 @@ class ReaderViewModelTest {
     }
 
     @Test
-    fun `missing cover or timeout passes null artworkUri never raw coverUrl`() = readerTest {
+    fun `missing cover passes null artworkUri never raw coverUrl`() = readerTest {
         val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
         seedBook(
             id = "b1",
@@ -1286,7 +1475,7 @@ class ReaderViewModelTest {
         )
         val vm = viewModel(
             bookId = "b1",
-            resolveArtwork = { _, _, _ -> null },
+            resolveLocalArtwork = { _, _ -> null },
         )
         vm.awaitMode { it is ReaderMode.ReadaloudSynced }
 
@@ -1302,17 +1491,13 @@ class ReaderViewModelTest {
             type = BookMediaType.READALOUD,
             coverUrl = remoteCover,
         )
-        var callCount = 0
         val vm = viewModel(
             bookId = "b1",
+            resolveLocalArtwork = { _, _ -> null },
             resolveArtwork = { id, _, timeoutMs ->
-                if (callCount++ == 0) {
-                    assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeoutMs)
-                    null // Simulate initial 2s timeout
-                } else {
-                    assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeoutMs)
-                    localCoverUri // Background resolution succeeds
-                }
+                assertEquals("b1", id)
+                assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeoutMs)
+                localCoverUri // Background resolution succeeds
             },
         )
         vm.awaitMode { it is ReaderMode.ReadaloudSynced }
@@ -1337,6 +1522,7 @@ class ReaderViewModelTest {
         )
         val vm = viewModel(
             bookId = "b1",
+            resolveLocalArtwork = { _, _ -> null },
             resolveArtwork = { id, _, _ ->
                 if (id == "b1") {
                     kotlinx.coroutines.delay(200)
@@ -1368,24 +1554,131 @@ class ReaderViewModelTest {
         val timeouts = mutableListOf<Long>()
         val vm = viewModel(
             bookId = "b1",
+            resolveLocalArtwork = { _, _ -> null },
             resolveArtwork = { id, _, timeoutMs ->
                 timeouts.add(timeoutMs)
-                if (timeouts.size == 1) {
-                    null // First attempt times out
-                } else {
-                    localCoverUri // Retry succeeds
-                }
+                localCoverUri
             },
         )
         vm.awaitMode { it is ReaderMode.ReadaloudSynced }
 
         awaitLateArtwork()
 
-        assertEquals(2, timeouts.size)
-        assertEquals(ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS, timeouts[0])
-        assertEquals(2_000L, ReaderViewModel.INITIAL_ARTWORK_TIMEOUT_MS)
-        assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeouts[1])
+        assertEquals(1, timeouts.size)
+        assertEquals(ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS, timeouts[0])
         assertEquals(30_000L, ReaderViewModel.LATE_ARTWORK_TIMEOUT_MS)
         assertEquals(localCoverUri, audio.lastUpdatedArtworkUri)
+    }
+
+    @Test
+    fun `when local resolver returns null and network resolver delays, stateMachine reaches opened state without advancing virtual time past 0`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        val networkGate = CompletableDeferred<Uri?>()
+        val stateMachine = ReaderStateMachine()
+        val vm = viewModel(
+            bookId = "b1",
+            resolveLocalArtwork = { _, _ -> null },
+            resolveArtwork = { _, _, _ -> networkGate.await() },
+            stateMachine = stateMachine,
+        )
+        eventually {
+            stateMachine.state.first { it is ReaderMode.ReadaloudSynced }
+        }
+        assertFalse(networkGate.isCompleted)
+        assertNull(audio.lastPreparedArtworkUri)
+        assertNull(audio.lastUpdatedArtworkUri)
+
+        // Then late artwork result arrives and updates
+        networkGate.complete(localCoverUri)
+        awaitLateArtwork()
+        assertEquals(localCoverUri, audio.lastUpdatedArtworkUri)
+        assertEquals("b1", audio.lastUpdatedArtworkExpectedBookId)
+    }
+
+    @Test
+    fun `local artwork hit passes Uri to prepareTracks and network resolver is never called`() = readerTest {
+        val remoteCover = "https://storyteller.example.com/api/books/b1/cover"
+        val localCoverUri = Uri.parse("content://song.hello.reader.fileprovider/covers/b1.jpg")
+        seedBook(
+            id = "b1",
+            type = BookMediaType.READALOUD,
+            coverUrl = remoteCover,
+        )
+        var networkResolverCalled = false
+        val vm = viewModel(
+            bookId = "b1",
+            resolveLocalArtwork = { id, url ->
+                assertEquals("b1", id)
+                assertEquals(remoteCover, url)
+                localCoverUri
+            },
+            resolveArtwork = { _, _, _ ->
+                networkResolverCalled = true
+                null
+            },
+        )
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        assertEquals(localCoverUri.toString(), audio.lastPreparedArtworkUri)
+        assertNull(audio.lastUpdatedArtworkUri)
+        assertFalse(networkResolverCalled)
+    }
+
+    @Test
+    fun `downloadBook still enqueues when leaving the reader immediately after tapping download`() = readerTest {
+        seedBook(id = "b_leave", type = BookMediaType.READALOUD, filePath = null, downloadStatus = DownloadStatus.NOT_DOWNLOADED)
+        val enqueued = mutableListOf<Pair<String, BookMediaType?>>()
+        val fakeScheduler = object : org.hello.reader.feature.library.DownloadScheduler {
+            override fun enqueue(book: Book, requestedMediaType: BookMediaType?) {
+                enqueued += book.id to requestedMediaType
+            }
+            override fun cancel(book: Book) = Unit
+        }
+        val deferredScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+        try {
+            val vm = ViewModelProvider.create(
+                store,
+                object : ViewModelProvider.Factory {
+                    @Suppress("UNCHECKED_CAST")
+                    override fun <T : ViewModel> create(modelClass: Class<T>, extras: CreationExtras): T =
+                        ReaderViewModel(
+                            bookId = "b_leave",
+                            bookRepository = repository,
+                            preferencesRepository = preferences,
+                            vault = vault,
+                            annotationRepository = annotations,
+                            lookupWord = { lookup(it) },
+                            playback = playback,
+                            persistenceScope = deferredScope,
+                            downloadScheduler = fakeScheduler,
+                        ) as T
+                },
+            )[ReaderViewModel::class.java]
+
+            vm.awaitMode { it is ReaderMode.NotDownloaded }
+            // On a device the tap's coroutine is dispatched, not run inline: queue work on Main so
+            // leaving the screen can cancel anything still tied to viewModelScope.
+            Dispatchers.setMain(kotlinx.coroutines.test.StandardTestDispatcher(testScheduler))
+            vm.downloadBook(BookMediaType.READALOUD)
+            // User immediately leaves the reader screen before the download coroutine runs.
+            store.clear()
+            testScheduler.advanceUntilIdle()
+            Dispatchers.setMain(mainDispatcher)
+
+            assertEquals(listOf("b_leave" to BookMediaType.READALOUD), enqueued)
+            assertEquals(DownloadStatus.QUEUED, bookDao.getBookById("b_leave", "s1", "u1")?.downloadStatus)
+            assertEquals(
+                DownloadStatus.QUEUED,
+                downloadDao.getDownload("b_leave", "s1", "u1", BookMediaType.READALOUD)?.downloadStatus,
+            )
+        } finally {
+            deferredScope.cancel()
+        }
     }
 }

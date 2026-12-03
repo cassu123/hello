@@ -24,6 +24,8 @@ data class ChapterParagraph(
     val text: String,
     val clipBeginMs: Long,
     val clipEndMs: Long,
+    val isChapterStart: Boolean = false,
+    val chapterTitle: String? = null,
 )
 
 /** A book's chapters plus lookups by paragraph and by narration position. */
@@ -36,23 +38,30 @@ class BookChapters private constructor(
     /** Prev/next and a contents list only make sense with more than one chapter. */
     val isNavigable: Boolean get() = chapters.size > 1
 
-    /** True when every chapter has narration timing, in reading order. */
-    val hasTiming: Boolean get() = chapters.isNotEmpty() && chapters.all { it.startMs != null }
+    /** True when at least one chapter has narration timing, in reading order. */
+    val hasTiming: Boolean get() = chapters.any { it.startMs != null }
 
     operator fun get(index: Int): BookChapter? = chapters.getOrNull(index)
 
     fun indexOfElement(elementId: String?): Int? = elementId?.let(chapterByElement::get)
 
-    /** The chapter narrated at [positionMs]: the last one starting at or before it. */
+    /** The first chapter after [index] with narration: picture and front-matter chapters have none. */
+    fun nextTimed(index: Int): BookChapter? = chapters.drop(index + 1).firstOrNull { it.startMs != null }
+
+    fun previousTimed(index: Int): BookChapter? = chapters.take(index.coerceAtLeast(0)).lastOrNull { it.startMs != null }
+
+    /** The chapter narrated at [positionMs]: the last timed one starting at or before it. */
     fun indexAt(positionMs: Long): Int? {
-        if (!hasTiming) return null
+        val timedIndices = chapters.indices.filter { chapters[it].startMs != null }
+        if (timedIndices.isEmpty()) return null
         var low = 0
-        var high = chapters.lastIndex
-        var found = 0
+        var high = timedIndices.lastIndex
+        var found = timedIndices[0]
         while (low <= high) {
             val mid = (low + high) ushr 1
-            if (chapters[mid].startMs!! <= positionMs) {
-                found = mid
+            val chapterIdx = timedIndices[mid]
+            if (chapters[chapterIdx].startMs!! <= positionMs) {
+                found = chapterIdx
                 low = mid + 1
             } else {
                 high = mid - 1
@@ -61,10 +70,12 @@ class BookChapters private constructor(
         return found
     }
 
-    /** Chapter starts as fractions of [totalMs], for tick marks on a scrubber. Skips the first (always 0). */
+    /** Chapter starts as fractions of [totalMs], for tick marks on a scrubber. Skips the first timed chapter. */
     fun tickFractions(totalMs: Long): List<Float> {
-        if (!hasTiming || totalMs <= 0L || !isNavigable) return emptyList()
-        return chapters.drop(1).map { (it.startMs!!.toDouble() / totalMs).toFloat().coerceIn(0f, 1f) }
+        if (totalMs <= 0L || !isNavigable) return emptyList()
+        val timedStarts = chapters.mapNotNull { it.startMs }
+        if (timedStarts.size <= 1) return emptyList()
+        return timedStarts.drop(1).map { (it.toDouble() / totalMs).toFloat().coerceIn(0f, 1f) }
     }
 
     companion object {
@@ -72,14 +83,15 @@ class BookChapters private constructor(
 
         private const val MAX_FALLBACK_TITLE = 80
 
-        fun buildFromTracks(tracks: List<AudioTrackItem>): BookChapters {
+        fun buildFromTracks(tracks: List<AudioTrackItem>, bookTitle: String? = null): BookChapters {
             if (tracks.isEmpty()) return EMPTY
             val chapters = tracks.mapIndexed { index, track ->
                 val rawName = track.file.nameWithoutExtension
                 val cleanTitle = rawName.replace('_', ' ').replace('-', ' ').trim()
                 BookChapter(
                     index = index,
-                    title = cleanTitle.ifBlank { "Track ${index + 1}" },
+                    // A book in one file is named by the book: the file is stored under the book's id.
+                    title = bookTitle?.takeIf { tracks.size == 1 && it.isNotBlank() } ?: cleanTitle.ifBlank { "Track ${index + 1}" },
                     href = track.audioSrc,
                     firstElementId = "track_$index",
                     startMs = track.startOffsetMs,
@@ -107,10 +119,14 @@ class BookChapters private constructor(
             val groups = mutableListOf<Pair<String, MutableList<ChapterParagraph>>>()
             var lastHref: String? = null
             for (paragraph in paragraphs) {
-                val startsChapter = paragraph.textHref != lastHref && (
+                val startsNewFile = paragraph.textHref != lastHref && (
                     groups.isEmpty() || tocTitles.isEmpty() || titleFor(paragraph.textHref) != null
                     )
-                if (startsChapter) {
+                val startsIntraDocChapter = paragraph.textHref == lastHref &&
+                    groups.isNotEmpty() &&
+                    paragraph.isChapterStart &&
+                    !paragraph.chapterTitle.isNullOrBlank()
+                if (startsNewFile || startsIntraDocChapter) {
                     groups += paragraph.textHref to mutableListOf(paragraph)
                 } else {
                     groups.last().second += paragraph
@@ -119,28 +135,32 @@ class BookChapters private constructor(
             }
 
             var chapters = groups.mapIndexed { index, (href, items) ->
+                val timedItems = if (timed) items.filter { it.clipEndMs > it.clipBeginMs } else emptyList()
                 BookChapter(
                     index = index,
-                    title = titleFor(href) ?: fallbackTitle(items.first().text),
+                    title = items.first().chapterTitle ?: titleFor(href) ?: fallbackTitle(items.first().text),
                     href = href,
                     firstElementId = items.first().elementId,
-                    startMs = if (timed) items.minOf { it.clipBeginMs } else null,
-                    endMs = if (timed) items.maxOf { it.clipEndMs } else null,
+                    startMs = if (timed && timedItems.isNotEmpty()) timedItems.minOf { it.clipBeginMs } else null,
+                    endMs = if (timed && timedItems.isNotEmpty()) timedItems.maxOf { it.clipEndMs } else null,
                 )
             }
-            // Each chapter must run forward through the audio; if starts restart (e.g. per-file), drop timing.
+            // Each timed chapter must run forward through the audio; if starts restart (e.g. per-file), drop timing.
             if (timed) {
-                if (chapters.zipWithNext().any { (a, b) -> b.startMs!! <= a.startMs!! }) {
+                val timedIndices = chapters.indices.filter { chapters[it].startMs != null }
+                if (timedIndices.zipWithNext().any { (i, j) -> chapters[j].startMs!! <= chapters[i].startMs!! }) {
                     chapters = chapters.map { it.copy(startMs = null, endMs = null) }
                 } else {
-                    chapters = chapters.mapIndexed { i, ch ->
-                        val nextStart = chapters.getOrNull(i + 1)?.startMs
+                    val updated = chapters.toMutableList()
+                    for (k in timedIndices.indices) {
+                        val idx = timedIndices[k]
+                        val nextStart = timedIndices.getOrNull(k + 1)?.let { chapters[it].startMs }
+                        val ch = updated[idx]
                         if (nextStart != null && ch.endMs != null && ch.endMs > nextStart) {
-                            ch.copy(endMs = maxOf(ch.startMs ?: 0L, nextStart))
-                        } else {
-                            ch
+                            updated[idx] = ch.copy(endMs = maxOf(ch.startMs ?: 0L, nextStart))
                         }
                     }
+                    chapters = updated
                 }
             }
 
@@ -179,19 +199,24 @@ private val chapterNumberWords = listOf(
     "First", "Second", "Third", "Fourth", "Fifth", "Sixth", "Seventh", "Eighth", "Ninth", "Tenth",
 ).joinToString("|")
 
+// 1 to 399. With M and D, words like MIX and DIV would be numbers too.
+private const val ROMAN_NUMERAL = "(?=[IVXLC])C{0,3}(?:XC|XL|L?X{0,3})(?:IX|IV|V?I{0,3})"
+
 private val chapterPrefixRegex = Regex(
-    """^(?:Chapter|Book|Part|Letter)\s+(?:[0-9]+|[IVXLCDM]+|$chapterNumberWords)\b.*""",
+    "^(?:Chapter|Book|Part|Letter)\\s+" +
+        "(?:[0-9]+|$ROMAN_NUMERAL|(?:$chapterNumberWords)(?:(?:-|\\s|\\sand\\s)(?:$chapterNumberWords))*)" +
+        "(?![\\p{L}\\p{N}])",
     RegexOption.IGNORE_CASE,
 )
 
 private val prologueEpilogueRegex = Regex(
-    """^(?:Prologue|Epilogue)\b.*""",
+    """^(?:Prologue|Epilogue)(?![\p{L}\p{N}])""",
     RegexOption.IGNORE_CASE,
 )
 
-private val romanNumeralRegex = Regex(
-    """^[IVXLCDM]{1,8}\.?$""",
-)
+private val romanNumeralRegex = Regex("^(?![LC]\\.?$)$ROMAN_NUMERAL\\.?$")
+
+private const val TITLE_SEPARATORS = ".:–—|-"
 
 /**
  * Heuristic to detect common chapter heading formats (e.g. "Chapter 1", "Part One", "Prologue", "IV").
@@ -199,7 +224,25 @@ private val romanNumeralRegex = Regex(
 fun isChapterHeadingText(text: String): Boolean {
     val trimmed = text.trim()
     if (trimmed.length > 80 || trimmed.isEmpty()) return false
-    return chapterPrefixRegex.matches(trimmed) ||
-        prologueEpilogueRegex.matches(trimmed) ||
-        romanNumeralRegex.matches(trimmed)
+    if (romanNumeralRegex.matches(trimmed)) return true
+    val label = chapterPrefixRegex.find(trimmed) ?: prologueEpilogueRegex.find(trimmed) ?: return false
+    return canFollowChapterLabel(trimmed.substring(label.range.last + 1))
 }
+
+/** Whether [rest] reads as a title after "Chapter 3", and not as the rest of a sentence. */
+private fun canFollowChapterLabel(rest: String): Boolean {
+    val text = rest.trimStart()
+    if (text.isEmpty()) return true
+    if (text.first() in TITLE_SEPARATORS) return text.first() in ":|" || !isSentence(text.drop(1).trim())
+    val endsLikeSentence = text.last() in ".!?;,"
+    if (text.first() == ',') return !endsLikeSentence
+    return rest.first().isWhitespace() && !text.first().isLowerCase() && !endsLikeSentence
+}
+
+/** "He never meant to stay." is a sentence; "The Door." is still a title. */
+private fun isSentence(text: String): Boolean {
+    if (text.isEmpty() || text.last() !in ".!?;,") return false
+    return text.first().isLowerCase() || text.split(' ').size > MAX_PUNCTUATED_TITLE_WORDS
+}
+
+private const val MAX_PUNCTUATED_TITLE_WORDS = 4

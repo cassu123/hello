@@ -6,9 +6,12 @@ import android.graphics.Canvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import androidx.core.graphics.createBitmap
+import androidx.core.graphics.scale
 import androidx.glance.appwidget.updateAll
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -145,11 +148,11 @@ object DownloadedBooksWidgetUpdater {
             return bitmap
         }
         return runCatching {
-            val scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true)
+            val scaled = bitmap.scale(targetWidth, targetHeight, filter = true)
             if (scaled.config == Bitmap.Config.RGB_565) {
                 scaled
             } else {
-                val converted = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565)
+                val converted = createBitmap(targetWidth, targetHeight, Bitmap.Config.RGB_565)
                 val canvas = Canvas(converted)
                 val paint = Paint(Paint.FILTER_BITMAP_FLAG)
                 canvas.drawBitmap(scaled, 0f, 0f, paint)
@@ -181,7 +184,7 @@ object DownloadedBooksWidgetUpdater {
         initialized = true
         val appContext = context.applicationContext ?: context
         scope.launch(ioDispatcher) {
-            runCatching {
+            try {
                 val vault = vaultProvider()
                 val bookRepository = bookRepositoryProvider()
                 initCompleted.set(true)
@@ -206,6 +209,9 @@ object DownloadedBooksWidgetUpdater {
                             }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
             }
         }
     }
@@ -243,18 +249,35 @@ object DownloadedBooksWidgetUpdater {
         isEInkDevice: Boolean = false,
         limit: Int = MAX_WIDGET_BOOKS,
     ): DownloadedBooksWidgetData = coroutineScope {
-        val downloadedBooks = runCatching { bookRepository.observeDownloadedBooks().first() }
-            .getOrDefault(emptyList())
+        val downloadedBooks = try {
+            bookRepository.observeDownloadedBooks().first()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            emptyList()
+        }
 
         val orderedBooks = selectAndOrderDownloadedBooks(downloadedBooks, limit)
         val targetSize = calculateCoverTargetSize(orderedBooks.size)
 
-        val settings = runCatching { readerPreferencesRepository.settings.first() }.getOrNull()
+        val settings = try {
+            readerPreferencesRepository.settings.first()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            null
+        }
         val isEInk = isEInkDevice || (settings?.eInkOptimized == true)
 
         val bookItems = orderedBooks.map { book ->
             async {
-                val rawCover = runCatching { loadCover(book, targetSize) }.getOrNull()
+                val rawCover = try {
+                    loadCover(book, targetSize)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
                 val scaledCover = if (rawCover != null) {
                     scaleBitmapToRgb565(rawCover, targetSize.width, targetSize.height)
                 } else null
@@ -333,13 +356,15 @@ object DownloadedBooksWidgetUpdater {
     private suspend fun updateAll(context: Context) {
         try {
             DownloadedBooksWidget().updateAll(context)
+        } catch (e: CancellationException) {
+            throw e
         } catch (_: Throwable) {
             // Widget host might be unavailable or uninstalled; ignore
         }
     }
 
     private fun Bitmap.toGrayscale(): Bitmap {
-        val gray = Bitmap.createBitmap(width, height, Bitmap.Config.RGB_565)
+        val gray = createBitmap(width, height, Bitmap.Config.RGB_565)
         val canvas = Canvas(gray)
         val paint = Paint()
         val matrix = ColorMatrix().apply { setSaturation(0f) }

@@ -24,6 +24,7 @@ class DeviceProfileAndKeyDispatcherTest {
         HardwareKeyDispatcher.isOverlayOpen = false
         HardwareKeyDispatcher.isChromeVisible = false
         HardwareKeyDispatcher.isPagedMode = true
+        HardwareKeyDispatcher.isRtl = false
     }
 
     @Test
@@ -238,5 +239,88 @@ class DeviceProfileAndKeyDispatcherTest {
         // TwoPageViewMode.ON always forces dual page
         assertTrue(shouldDisplayDualPage(TwoPageViewMode.ON, 412f, 915f, isBookPosture = false))
         assertTrue(shouldDisplayDualPage(TwoPageViewMode.ON, 600f, 800f, isBookPosture = false))
+    }
+
+    @Test
+    fun `isColorEInkDevice and isOnyxColorDevice detect Onyx Boox Go Color 7 and color e-readers accurately`() {
+        // Onyx Color E-Ink models
+        assertTrue(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Go Color 7"))
+        assertTrue(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "GoColor7"))
+        assertTrue(DeviceProfile.isOnyxColorDevice(brand = "Onyx", model = "Tab Mini C"))
+        assertTrue(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Tab Ultra C Pro"))
+        assertTrue(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Note Air 3C"))
+        assertTrue(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Note Air4 C"))
+
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "Onyx", model = "Go Color 7"))
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "Hisense", model = "A7 CC"))
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "Hisense", model = "A5 Pro CC"))
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "PocketBook", model = "Era Color"))
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "Kobo", model = "Libra Colour"))
+        assertTrue(DeviceProfile.isColorEInkDevice(manufacturer = "Bigme", model = "B751C Color"))
+
+        // Monochrome E-Ink devices are NOT color E-Ink
+        assertFalse(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Boox Page"))
+        assertFalse(DeviceProfile.isOnyxColorDevice(manufacturer = "Onyx", model = "Palma"))
+        assertFalse(DeviceProfile.isColorEInkDevice(manufacturer = "Onyx", model = "Boox Page"))
+        assertFalse(DeviceProfile.isColorEInkDevice(manufacturer = "Supernote", model = "A6X2"))
+
+        // Non-E-Ink tablets or phones containing "Color" are NOT color E-Ink
+        assertFalse(DeviceProfile.isOnyxColorDevice(manufacturer = "Generic", model = "Tablet Color 7"))
+        assertFalse(DeviceProfile.isColorEInkDevice(manufacturer = "Generic", model = "Tablet Color 7"))
+        assertFalse(DeviceProfile.isColorEInkDevice(manufacturer = "Google", model = "Pixel 9 Pro"))
+    }
+
+    @Test
+    fun `recommendedImageRefreshInterval tunes ghosting refresh for color and monochrome E-Ink`() {
+        // Explicit "Off" (0) is always preserved
+        assertEquals(0, DeviceProfile.recommendedImageRefreshInterval(0, isColorEInk = true, isEInk = true))
+        assertEquals(0, DeviceProfile.recommendedImageRefreshInterval(0, isColorEInk = false, isEInk = true))
+
+        // Color E-Ink (Onyx Boox Go Color 7) clamps image/comic refresh to every 2 pages
+        assertEquals(2, DeviceProfile.recommendedImageRefreshInterval(10, isColorEInk = true, isEInk = true))
+        assertEquals(1, DeviceProfile.recommendedImageRefreshInterval(1, isColorEInk = true, isEInk = true))
+
+        // Monochrome E-Ink clamps image/comic refresh to every 3 pages
+        assertEquals(3, DeviceProfile.recommendedImageRefreshInterval(10, isColorEInk = false, isEInk = true))
+        assertEquals(2, DeviceProfile.recommendedImageRefreshInterval(2, isColorEInk = false, isEInk = true))
+
+        // Standard LCD/OLED returns configured interval unchanged
+        assertEquals(10, DeviceProfile.recommendedImageRefreshInterval(10, isColorEInk = false, isEInk = false))
+    }
+
+    @Test
+    fun `H1 HardwareKeyDispatcher flips DPAD left and right in RTL while keeping Volume Page and DPAD up and down logical`() = runTest {
+        HardwareKeyDispatcher.isReaderActive = true
+        HardwareKeyDispatcher.volumeKeysTurnPages = true
+
+        val emitted = mutableListOf<Int>()
+        val job = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            HardwareKeyDispatcher.pageTurnEvents.collect { emitted.add(it) }
+        }
+
+        val allKeys = listOf(
+            HardwareKeyDispatcher.KEYCODE_VOLUME_DOWN,
+            HardwareKeyDispatcher.KEYCODE_VOLUME_UP,
+            HardwareKeyDispatcher.KEYCODE_PAGE_DOWN,
+            HardwareKeyDispatcher.KEYCODE_PAGE_UP,
+            HardwareKeyDispatcher.KEYCODE_DPAD_DOWN,
+            HardwareKeyDispatcher.KEYCODE_DPAD_UP,
+            HardwareKeyDispatcher.KEYCODE_DPAD_RIGHT,
+            HardwareKeyDispatcher.KEYCODE_DPAD_LEFT,
+        )
+
+        HardwareKeyDispatcher.isRtl = false
+        for (key in allKeys) assertTrue(HardwareKeyDispatcher.onKeyDown(key))
+        testScheduler.advanceUntilIdle()
+        assertEquals(listOf(1, -1, 1, -1, 1, -1, 1, -1), emitted)
+
+        emitted.clear()
+        HardwareKeyDispatcher.isRtl = true
+        for (key in allKeys) assertTrue(HardwareKeyDispatcher.onKeyDown(key))
+        testScheduler.advanceUntilIdle()
+        // Volume, Page, and D-pad Up/Down stay logical (+1/-1); D-pad Left goes next (+1), D-pad Right goes prev (-1).
+        assertEquals(listOf(1, -1, 1, -1, 1, -1, -1, 1), emitted)
+
+        job.cancel()
     }
 }

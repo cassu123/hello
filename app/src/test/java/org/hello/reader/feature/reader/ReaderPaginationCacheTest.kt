@@ -1,7 +1,16 @@
 package org.hello.reader.feature.reader
 
+import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.runTest
+import org.hello.reader.core.util.ReaderCacheUtils
 import org.hello.reader.core.util.ReaderPerfTracker
+import org.hello.reader.regression.SettledTemporaryFolder
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -11,7 +20,6 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
-import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataOutputStream
@@ -20,7 +28,7 @@ import java.io.File
 class ReaderPaginationCacheTest {
 
     @get:Rule
-    val tempFolder = TemporaryFolder()
+    val tempFolder = SettledTemporaryFolder()
 
     private val sampleSentences = listOf(
         ReaderSentenceItem(
@@ -72,12 +80,10 @@ class ReaderPaginationCacheTest {
         ReaderPaginationCache.serialize(samplePages, sampleSentences, bos)
 
         val bis = ByteArrayInputStream(bos.toByteArray())
-        val restored = ReaderPaginationCache.deserialize(bis, sampleSentences)
-
-        assertNotNull(restored)
+        val restored = checkNotNull(ReaderPaginationCache.deserialize(bis, sampleSentences))
         // Fresh vs cached page equality
         assertEquals(samplePages, restored)
-        assertEquals(2, restored!!.size)
+        assertEquals(2, restored.size)
         assertEquals(3, restored[0].fragments.size)
         assertEquals(2, restored[1].fragments.size)
         assertEquals("It was the best of times,", restored[0].fragments[0].text)
@@ -110,9 +116,8 @@ class ReaderPaginationCacheTest {
         val bos = ByteArrayOutputStream()
         ReaderPaginationCache.serialize(pages, sentences, bos)
 
-        val restored = ReaderPaginationCache.deserialize(ByteArrayInputStream(bos.toByteArray()), sentences)
-        assertNotNull(restored)
-        assertEquals(2, restored!!.size)
+        val restored = checkNotNull(ReaderPaginationCache.deserialize(ByteArrayInputStream(bos.toByteArray()), sentences))
+        assertEquals(2, restored.size)
 
         // Must resolve to the exact sentence instance, not the first one matching elementId
         assertSame("Fragment 0 must map to sentenceCh1", sentenceCh1, restored[0].fragments[0].sentence)
@@ -212,6 +217,75 @@ class ReaderPaginationCacheTest {
         assertNotEquals(baseKey, ReaderPaginationCache.computeKey(base.copy(appVersionCode = 11L)))
         // 18. buildFingerprint (OS update / system font change)
         assertNotEquals(baseKey, ReaderPaginationCache.computeKey(base.copy(buildFingerprint = "google/pixel/device:15/...")))
+        // 19. localeTags (hyphenation and dictionary rules)
+        assertNotEquals(baseKey, ReaderPaginationCache.computeKey(base.copy(localeTags = "de-DE")))
+    }
+
+    @Test
+    fun computeKey_distinguishesLocalesAndMatchesIdenticalParams() {
+        val baseEn = PaginationCacheParams(
+            contentFingerprint = "fingerprint_locale",
+            sentenceCount = 50,
+            textWidthPx = 800,
+            pageHeightPx = 1200f,
+            paragraphSpacingPx = 16f,
+            density = 2.5f,
+            fontScale = 1.0f,
+            fontFamilyName = "Literata",
+            customFontUri = "",
+            fontSizeSp = 18f,
+            lineHeightSp = 26f,
+            letterSpacingEm = 0.02f,
+            fontWeight = 400,
+            textAlign = "Start",
+            hyphens = "Auto",
+            lineBreak = "Simple",
+            localeTags = "en-US",
+            appVersionCode = 10L,
+            buildFingerprint = "test-fingerprint",
+        )
+        val baseDe = baseEn.copy(localeTags = "de-DE")
+        val identicalEn = baseEn.copy()
+
+        val keyEn = ReaderPaginationCache.computeKey(baseEn)
+        val keyDe = ReaderPaginationCache.computeKey(baseDe)
+        val keyIdentical = ReaderPaginationCache.computeKey(identicalEn)
+
+        assertNotEquals("Different locales (en-US vs de-DE) must produce different cache keys", keyEn, keyDe)
+        assertEquals("Identical parameters must produce identical cache keys", keyEn, keyIdentical)
+    }
+
+    @Test
+    fun saveAsync_usesReaderCacheUtilsWriteScopeByDefault() = runTest {
+        val cacheDir = tempFolder.newFolder("reader-cache")
+        val originalScope = ReaderCacheUtils.writeScope
+        var writeScopeDispatched = false
+        val trackingDispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                writeScopeDispatched = true
+                Dispatchers.IO.dispatch(context, block)
+            }
+        }
+        val testScope = CoroutineScope(SupervisorJob() + trackingDispatcher)
+        try {
+            ReaderCacheUtils.writeScope = testScope
+            val job = ReaderPaginationCache.saveAsync(
+                cacheDir = cacheDir,
+                key = "scope_test_key",
+                pages = emptyList(),
+                sentences = emptyList(),
+            )
+            val nonNullJob = checkNotNull(job) { "saveAsync should return a non-null Job" }
+            nonNullJob.join()
+            assertTrue(
+                "saveAsync without explicit scope must dispatch onto ReaderCacheUtils.writeScope",
+                writeScopeDispatched,
+            )
+            val files = checkNotNull(cacheDir.listFiles { f -> f.name.startsWith(ReaderPaginationCache.PREFIX_PAGES) })
+            assertEquals("Cache file must be created on disk", 1, files.size)
+        } finally {
+            ReaderCacheUtils.writeScope = originalScope
+        }
     }
 
     @Test

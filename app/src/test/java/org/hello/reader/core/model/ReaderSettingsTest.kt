@@ -468,4 +468,191 @@ class ReaderSettingsTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun `withEInkOptimized sets zero animation, ghosting refresh default, and preserves custom interval`() {
+        val base = ReaderSettings(
+            eInkOptimized = false,
+            pageTurnAnimation = PageTurnAnimation.CURL,
+            fullRefreshIntervalPages = 0,
+        )
+        val colorOptimized = base.withEInkOptimized(enabled = true, isColorEInk = true)
+        assertTrue(colorOptimized.eInkOptimized)
+        assertEquals(PageTurnAnimation.NONE, colorOptimized.pageTurnAnimation)
+        assertEquals(5, colorOptimized.fullRefreshIntervalPages)
+
+        val monoOptimized = base.withEInkOptimized(enabled = true, isColorEInk = false)
+        assertTrue(monoOptimized.eInkOptimized)
+        assertEquals(PageTurnAnimation.NONE, monoOptimized.pageTurnAnimation)
+        assertEquals(10, monoOptimized.fullRefreshIntervalPages)
+
+        // Existing user interval is preserved when re-enabling E-Ink mode
+        val customInterval = base.copy(fullRefreshIntervalPages = 2).withEInkOptimized(enabled = true, isColorEInk = true)
+        assertEquals(2, customInterval.fullRefreshIntervalPages)
+
+        val turnedOff = colorOptimized.withEInkOptimized(enabled = false)
+        assertFalse(turnedOff.eInkOptimized)
+        assertEquals(PageTurnAnimation.CURL, turnedOff.pageTurnAnimation)
+        assertEquals(5, turnedOff.fullRefreshIntervalPages)
+    }
+
+    @Test
+    fun `eInkImageFilterMode round-trips and E-Ink Crisp preset is present in defaults`() = runBlocking {
+        val eInkPreset = DefaultReadingProfiles.firstOrNull { it.id == "preset_eink" }
+        assertTrue(eInkPreset != null)
+        assertEquals("E-Ink Crisp", eInkPreset!!.name)
+        assertEquals(1, eInkPreset.boldWeight)
+        assertEquals(105, eInkPreset.fontScalePercent)
+        assertEquals(ReadingLayoutMode.PAGED, eInkPreset.layoutMode)
+
+        val applied = ReaderSettings().applyProfile(eInkPreset)
+        assertTrue(eInkPreset.matches(applied))
+
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val repo = ReaderPreferencesRepository(
+                PreferenceDataStoreFactory.create(scope = scope) { tmp.newFile("eink_filter_test.preferences_pb").also { it.delete() } },
+            )
+            assertEquals(EInkImageFilterMode.AUTO, ReaderSettings().eInkImageFilterMode)
+            repo.updateSettings { it.copy(eInkImageFilterMode = EInkImageFilterMode.VIVID_COLOR) }
+            assertEquals(EInkImageFilterMode.VIVID_COLOR, repo.settings.first().eInkImageFilterMode)
+
+            // Upgrading from an install with older saved profiles merges in preset_eink
+            val legacyJson = """{"readingProfiles":[{"id":"preset_default","name":"Default"}]}"""
+            val upgraded = repo.decodeSettings(legacyJson)
+            assertTrue(upgraded.readingProfiles.any { it.id == "preset_default" })
+            assertTrue(upgraded.readingProfiles.any { it.id == "preset_eink" })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `H7 withEInkOptimized preserves and restores previous pageTurnAnimation across Slide Cover None and Curl`() = runBlocking {
+        for (anim in PageTurnAnimation.entries) {
+            val initial = ReaderSettings(eInkOptimized = false, pageTurnAnimation = anim)
+            val enabled = initial.withEInkOptimized(enabled = true, isColorEInk = false)
+            assertTrue(enabled.eInkOptimized)
+            assertEquals(PageTurnAnimation.NONE, enabled.pageTurnAnimation)
+
+            val restored = enabled.withEInkOptimized(enabled = false, isColorEInk = false)
+            assertFalse(restored.eInkOptimized)
+            assertEquals("Expected $anim to be restored after E-Ink off", anim, restored.pageTurnAnimation)
+        }
+
+        val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+        try {
+            val repo = ReaderPreferencesRepository(
+                PreferenceDataStoreFactory.create(scope = scope) { tmp.newFile("eink_anim_restore.preferences_pb").also { it.delete() } },
+            )
+            repo.updateSettings { it.copy(eInkOptimized = false, pageTurnAnimation = PageTurnAnimation.SLIDE) }
+            repo.updateSettings { it.withEInkOptimized(enabled = true, isColorEInk = true) }
+            repo.updateSettings { it.withEInkOptimized(enabled = false, isColorEInk = true) }
+            assertEquals(PageTurnAnimation.SLIDE, repo.settings.first().pageTurnAnimation)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `H2 isSafeSvgMarkup allows standard SVG 1_1 DOCTYPE and runs linearly while blocking XXE and external refs`() {
+        val safeSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100">
+              <defs><linearGradient id="g"><stop offset="0%" stop-color="#000"/></linearGradient></defs>
+              <rect id="r" width="100" height="100" fill="url(#g)"/>
+              <use xlink:href="#r"/>
+            </svg>
+        """.trimIndent()
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup(safeSvg))
+
+        val standardSvg11 = """
+            <?xml version="1.0"?>
+            <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+            <svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10"/></svg>
+        """.trimIndent()
+        assertTrue("Standard SVG 1.1 DOCTYPE should be allowed", org.hello.reader.app.isSafeSvgMarkup(standardSvg11))
+
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<!DOCTYPE svg [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><svg/>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<!DOCTYPE svg SYSTEM "https://evil.example/xxe.dtd"><svg/>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<!ENTITY xxe SYSTEM "file:///etc/passwd"><svg/>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image xlink:href="https://evil.example/track.png"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="http://127.0.0.1/local.png"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="file:///etc/passwd"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="../../secret.png"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><rect fill="url(https://evil.example/bg.png)"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><style>@import "https://evil.example/a.css";</style></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<?xml-stylesheet href="https://evil.example/a.css"?><svg/>"""))
+        // Embedded raster base64 allowed ONLY on <image> (not SVG/HTML payloads or other resource refs)
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:image/svg+xml;base64,PHN2Zy8+"/></svg>"""))
+        assertFalse(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:text/html;base64,PHNjcmlwdD4="/></svg>"""))
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg><image xlink:href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="/></svg>"""))
+        val jpeg1x1 = java.util.Base64.getEncoder().encodeToString(byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xC0.toByte(), 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11, 0x00, 0xFF.toByte(), 0xD9.toByte()))
+        val gif1x1 = java.util.Base64.getEncoder().encodeToString("GIF89a\u0001\u0000\u0001\u0000".toByteArray(Charsets.ISO_8859_1))
+        val webp1x1 = java.util.Base64.getEncoder().encodeToString(
+            "RIFF".toByteArray(Charsets.US_ASCII) + byteArrayOf(22, 0, 0, 0) +
+                "WEBPVP8X".toByteArray(Charsets.US_ASCII) + byteArrayOf(10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0),
+        )
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:image/jpeg;base64,$jpeg1x1"/></svg>"""))
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:image/gif;base64,$gif1x1"/></svg>"""))
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:image/webp;base64,$webp1x1"/></svg>"""))
+        assertFalse("Corrupt/truncated embedded raster header without dimensions must be blocked", org.hello.reader.app.isSafeSvgMarkup("""<svg><image href="data:image/jpeg;base64,/9j/4AAQ"/></svg>"""))
+        // Links on <a> (credits/licenses) are not fetched by the SVG renderer and must not blank the image
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg><a href="https://creativecommons.org/licenses/by/4.0/"><text>CC BY</text></a></svg>"""))
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("""<svg xmlns:xlink="http://www.w3.org/1999/xlink"><a xlink:href="https://example.com"><rect width="10" height="10"/></a></svg>"""))
+
+        val tStart = System.nanoTime()
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("url(".repeat(16_000)))
+        val urlElapsedMs = (System.nanoTime() - tStart) / 1_000_000L
+        assertTrue("Expected linear time (<500ms) for 64KB url( input, took ${urlElapsedMs}ms", urlElapsedMs < 500L)
+
+        val cdataStart = System.nanoTime()
+        assertTrue(org.hello.reader.app.isSafeSvgMarkup("<svg>" + "<![CDATA[".repeat(60_000) + "]]></svg>"))
+        val cdataElapsedMs = (System.nanoTime() - cdataStart) / 1_000_000L
+        assertTrue("Expected linear time (<500ms) for repeated CDATA input, took ${cdataElapsedMs}ms", cdataElapsedMs < 500L)
+
+        // Full-stream & encoding checks (SvgProbe cases)
+        val bomb = """<!DOCTYPE svg [<!ENTITY a "aaaa">]><svg><text>&a;</text></svg>"""
+        assertFalse(org.hello.reader.app.isSafeSvgBytes(("<!--" + " ".repeat(70_000) + "-->" + bomb).toByteArray(Charsets.UTF_8)))
+        assertFalse(org.hello.reader.app.isSafeSvgBytes(("\uFEFF" + bomb).toByteArray(Charsets.UTF_16LE)))
+        assertFalse(org.hello.reader.app.isSafeSvgBytes(("\uFEFF" + bomb).toByteArray(Charsets.UTF_16BE)))
+        assertFalse(org.hello.reader.app.isSafeSvgBytes(bomb.toByteArray(Charsets.UTF_16LE)))
+        assertTrue(org.hello.reader.app.isSafeSvgBytes(standardSvg11.toByteArray(Charsets.UTF_8)))
+        assertTrue(org.hello.reader.app.isSafeSvgBytes(("\uFEFF" + standardSvg11).toByteArray(Charsets.UTF_16LE)))
+    }
+
+    @Test
+    fun `H2 embedded raster data URI enforces pixel limit and SVG use fan-out is bounded linearly`() {
+        fun pngHeader(w: Int, h: Int): ByteArray = byteArrayOf(
+            0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+            0, 0, 0, 13, 73, 72, 68, 82,
+            (w ushr 24).toByte(), (w ushr 16).toByte(), (w ushr 8).toByte(), w.toByte(),
+            (h ushr 24).toByte(), (h ushr 16).toByte(), (h ushr 8).toByte(), h.toByte(),
+            8, 2, 0, 0, 0,
+        )
+        fun svgWithPng(w: Int, h: Int): String {
+            val b64 = java.util.Base64.getEncoder().encodeToString(pngHeader(w, h))
+            return """<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><image width="100" height="100" xlink:href="data:image/png;base64,$b64"/></svg>"""
+        }
+
+        assertTrue("4000x4000 embedded PNG (16 MP <= 36 MP) should be allowed", org.hello.reader.app.isSafeSvgMarkup(svgWithPng(4000, 4000)))
+        assertFalse("12000x12000 embedded PNG (144 MP) must be blocked", org.hello.reader.app.isSafeSvgMarkup(svgWithPng(12000, 12000)))
+        assertFalse("20000x20000 embedded PNG (400 MP) must be blocked", org.hello.reader.app.isSafeSvgMarkup(svgWithPng(20000, 20000)))
+
+        // Billion-laughs <use> fan-out bomb (10^8 expanded nodes in ~2 KB)
+        val defs = StringBuilder("""<g id="l0"><rect width="1" height="1"/></g>""")
+        for (l in 1..8) defs.append("<g id=\"l$l\">" + "<use xlink:href=\"#l${l - 1}\"/>".repeat(10) + "</g>")
+        val bombSvg = """<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="100" height="100"><defs>$defs</defs><use xlink:href="#l8"/></svg>"""
+        val t0 = System.nanoTime()
+        assertFalse("Exponential <use> fan-out bomb must be rejected", org.hello.reader.app.isSafeSvgMarkup(bombSvg))
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue("Expected linear rejection (<500ms), took ${elapsedMs}ms", elapsedMs < 500L)
+
+        // Direct cycle in <use> must also be rejected
+        val cyclicSvg = """<svg xmlns="http://www.w3.org/2000/svg"><defs><g id="a"><use href="#b"/></g><g id="b"><use href="#a"/></g></defs><use href="#a"/></svg>"""
+        assertFalse("Cyclic <use> must be rejected", org.hello.reader.app.isSafeSvgMarkup(cyclicSvg))
+
+        // Normal benign <use> reuse remains allowed
+        val normalUseSvg = """<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><defs><circle id="dot" r="4"/></defs><use href="#dot" x="10"/><use href="#dot" x="20"/></svg>"""
+        assertTrue("Normal benign <use> must remain allowed", org.hello.reader.app.isSafeSvgMarkup(normalUseSvg))
+    }
 }

@@ -7,6 +7,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import org.hello.reader.core.data.BookRepository
 import org.hello.reader.core.data.ReaderPreferencesRepository
@@ -356,5 +357,143 @@ class ContinueReadingWidgetTest {
         } finally {
             ContinueReadingWidgetUpdater.reset()
         }
+    }
+
+    @Test
+    fun `loadCoverBitmap returns null for unsafe book id with no cover url`() = runTest {
+        val dummyContext = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getFilesDir(): File = File(System.getProperty("java.io.tmpdir"), "test-files")
+        }
+        val unsafeBook = org.hello.reader.core.model.Book(
+            id = "../unsafe",
+            serverId = "s1",
+            userId = "u1",
+            title = "Unsafe Book",
+            authors = listOf("Author"),
+            coverUrl = null,
+            mediaType = org.hello.reader.core.model.BookMediaType.READALOUD,
+            downloadStatus = org.hello.reader.core.model.DownloadStatus.DOWNLOADED,
+        )
+        val bitmap = ContinueReadingWidgetUpdater.loadCoverBitmap(dummyContext, unsafeBook)
+        assertNull(bitmap)
+    }
+
+    @Test
+    fun `loadCoverBitmap returns null and skips file read when file URI is outside allowed dirs`() = runTest {
+        val filesDir = File(System.getProperty("java.io.tmpdir"), "test-files-policy-${System.currentTimeMillis()}").apply { mkdirs() }
+        val sharedPrefsDir = File(filesDir.parentFile, "shared_prefs").apply { mkdirs() }
+        val sensitiveFile = File(sharedPrefsDir, "auth.xml").apply { writeText("<secret>KEY</secret>") }
+
+        val dummyContext = object : android.content.ContextWrapper(null) {
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getFilesDir(): File = filesDir
+            override fun getPackageName(): String = "song.hello.reader"
+        }
+
+        val bookWithDisallowedCover = org.hello.reader.core.model.Book(
+            id = "b_disallowed_cover",
+            serverId = "s1",
+            userId = "u1",
+            title = "Disallowed Book",
+            authors = listOf("Author"),
+            coverUrl = "file://${sensitiveFile.absolutePath}",
+            mediaType = org.hello.reader.core.model.BookMediaType.READALOUD,
+            downloadStatus = org.hello.reader.core.model.DownloadStatus.DOWNLOADED,
+        )
+
+        val bitmap = ContinueReadingWidgetUpdater.loadCoverBitmap(dummyContext, bookWithDisallowedCover)
+        assertNull("Must not read bitmap from disallowed file path outside covers/books/servers", bitmap)
+    }
+
+    @Test
+    fun `loadCoverBitmap propagates CancellationException when cancelled during image load`() = runTest {
+        val entered = kotlinx.coroutines.CompletableDeferred<Unit>()
+        val suspendingLoader = object : coil.ImageLoader {
+            override val defaults = coil.request.DefaultRequestOptions()
+            override val components = coil.ComponentRegistry()
+            override val memoryCache: coil.memory.MemoryCache? = null
+            override val diskCache: coil.disk.DiskCache? = null
+            override fun enqueue(request: coil.request.ImageRequest): coil.request.Disposable = error("unused")
+            override suspend fun execute(request: coil.request.ImageRequest): coil.request.ImageResult {
+                entered.complete(Unit)
+                return kotlinx.coroutines.suspendCancellableCoroutine<coil.request.ImageResult> {
+                    // Suspends until cancelled
+                }
+            }
+            override fun shutdown() {}
+            override fun newBuilder(): coil.ImageLoader.Builder = error("unused")
+        }
+
+        val dummyContext = object : android.content.ContextWrapper(null) {
+            override fun getBaseContext(): android.content.Context? = null
+            override fun getApplicationContext(): android.content.Context = this
+            override fun getFilesDir(): File = File(System.getProperty("java.io.tmpdir"), "test-files-cancel")
+        }
+        val book = org.hello.reader.core.model.Book(
+            id = "b_cancel_widget",
+            serverId = "s1",
+            userId = "u1",
+            title = "Cancel Book",
+            authors = listOf("Author"),
+            coverUrl = "https://example.com/cover.jpg",
+            mediaType = org.hello.reader.core.model.BookMediaType.READALOUD,
+            downloadStatus = org.hello.reader.core.model.DownloadStatus.DOWNLOADED,
+        )
+
+        var returnedBitmap: android.graphics.Bitmap? = null
+        var cancellationPropagated = false
+
+        val unconfinedDispatcher = kotlinx.coroutines.test.UnconfinedTestDispatcher(testScheduler)
+        val job = launch(unconfinedDispatcher) {
+            try {
+                returnedBitmap = ContinueReadingWidgetUpdater.loadCoverBitmap(
+                    context = dummyContext,
+                    book = book,
+                    imageLoader = suspendingLoader,
+                    ioDispatcher = unconfinedDispatcher,
+                )
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                cancellationPropagated = true
+                throw e
+            }
+        }
+
+        assertTrue("suspendingLoader must have been entered", entered.isCompleted)
+        assertTrue("Job should be active and suspended in execute", job.isActive)
+
+        job.cancel()
+        job.join()
+
+        assertTrue("Job must be cancelled", job.isCancelled)
+        assertTrue("CancellationException must propagate out of loadCoverBitmap", cancellationPropagated)
+        assertNull("loadCoverBitmap must not return a value on cancellation", returnedBitmap)
+
+        // Mutation test sensitivity: verify CancellationException thrown during image load is not swallowed by runCatching
+        val cancelException = kotlinx.coroutines.CancellationException("Image download cancelled")
+        val throwingLoader = object : coil.ImageLoader {
+            override val defaults = coil.request.DefaultRequestOptions()
+            override val components = coil.ComponentRegistry()
+            override val memoryCache: coil.memory.MemoryCache? = null
+            override val diskCache: coil.disk.DiskCache? = null
+            override fun enqueue(request: coil.request.ImageRequest): coil.request.Disposable = error("unused")
+            override suspend fun execute(request: coil.request.ImageRequest): coil.request.ImageResult {
+                throw cancelException
+            }
+            override fun shutdown() {}
+            override fun newBuilder(): coil.ImageLoader.Builder = error("unused")
+        }
+        val thrown = runCatching {
+            ContinueReadingWidgetUpdater.loadCoverBitmap(
+                context = dummyContext,
+                book = book,
+                imageLoader = throwingLoader,
+                ioDispatcher = unconfinedDispatcher,
+            )
+        }.exceptionOrNull()
+        assertTrue(
+            "CancellationException thrown during image load must not be swallowed into null",
+            thrown is kotlinx.coroutines.CancellationException
+        )
     }
 }

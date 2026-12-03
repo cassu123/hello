@@ -29,33 +29,16 @@ data class SmilParNode(
  */
 object SmilParser {
 
-    private val parBlockRegex = Regex(
-        pattern = """<par\b([^>]*)>(.*?)</par>""",
-        options = setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
-    )
-    private val textTagRegex = Regex(
-        pattern = """<text\b([^>]*)/?>""",
-        option = RegexOption.IGNORE_CASE,
-    )
-    private val audioTagRegex = Regex(
-        pattern = """<audio\b([^>]*)/?>""",
-        option = RegexOption.IGNORE_CASE,
-    )
-    private val attrRegex = Regex(
-        pattern = """([a-zA-Z0-9_:-]+)\s*=\s*["']([^"']*)["']""",
-    )
-
     fun parse(smilXml: String): List<SmilParNode> {
         val results = mutableListOf<SmilParNode>()
         var autoIndex = 0
 
-        for (parMatch in parBlockRegex.findAll(smilXml)) {
-            val parAttrs = parseAttributes(parMatch.groupValues[1])
-            val innerXml = parMatch.groupValues[2]
+        for (par in Markup.elements(smilXml, "par")) {
+            val parAttrs = parseAttributes(par.attributes)
 
-            val textAttrs = textTagRegex.find(innerXml)?.let { parseAttributes(it.groupValues[1]) }
+            val textAttrs = Markup.openTags(par.body, "text").firstOrNull()?.let { parseAttributes(it.attributes) }
                 ?: continue
-            val audioAttrs = audioTagRegex.find(innerXml)?.let { parseAttributes(it.groupValues[1]) }
+            val audioAttrs = Markup.openTags(par.body, "audio").firstOrNull()?.let { parseAttributes(it.attributes) }
                 ?: continue
 
             val rawTextSrc = textAttrs["src"]?.trim().orEmpty()
@@ -123,7 +106,7 @@ object SmilParser {
     }
 
     private fun parseAttributes(attrText: String): Map<String, String> =
-        attrRegex.findAll(attrText).associate { match ->
+        Markup.attributeRegex.findAll(attrText).associate { match ->
             match.groupValues[1] to match.groupValues[2]
         }
 }

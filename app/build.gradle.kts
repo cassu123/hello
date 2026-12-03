@@ -20,6 +20,8 @@ val keystoreProperties = Properties().apply {
 }
 
 android {
+    // E5: Room migration tests read the exported schemas.
+    sourceSets.getByName("androidTest").assets.srcDir("$projectDir/schemas")
     namespace = "org.hello.reader"
     compileSdk = 36
 
@@ -27,8 +29,8 @@ android {
         applicationId = "song.hello.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.3"
+        versionCode = 11
+        versionName = "1.8.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -80,6 +82,10 @@ android {
 
     testOptions {
         unitTests.isReturnDefaultValues = false
+    }
+
+    lint {
+        disable += "LogNotTimber"
     }
 }
 
@@ -138,7 +144,9 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.retrofit.kotlinx.serialization)
 
+    // SU10: kept for ONE release only, to read the old vault during migration (then delete).
     implementation(libs.androidx.security.crypto)
+    implementation(libs.tink.android)
 
     implementation(libs.androidx.camera.camera2)
     implementation(libs.androidx.camera.lifecycle)
@@ -146,6 +154,7 @@ dependencies {
     implementation(libs.mlkit.barcode.scanning)
 
     implementation(libs.coil.compose)
+    implementation(libs.coil.svg)
     implementation(libs.androidx.work.runtime.ktx)
     implementation(libs.androidx.datastore.preferences)
     implementation(libs.androidx.window)
@@ -158,6 +167,7 @@ dependencies {
     testImplementation(libs.sqlite.jdbc)
 
     androidTestImplementation(libs.androidx.junit)
+    androidTestImplementation(libs.androidx.room.testing)
     androidTestImplementation(libs.androidx.espresso.core)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)

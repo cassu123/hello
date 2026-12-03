@@ -47,7 +47,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.ListItem
 import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SnackbarHost
@@ -59,6 +58,10 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import org.hello.reader.core.model.BookCollection
+import org.hello.reader.core.error.AppError
+import org.hello.reader.core.error.ErrorRecovery
+import org.hello.reader.core.error.text
+import android.content.Intent
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -90,6 +93,7 @@ import org.hello.reader.core.model.HomeShelfConfig
 import org.hello.reader.core.model.HomeShelfType
 import org.hello.reader.feature.onboarding.switcher.ServerSwitcherSheet
 import org.hello.reader.feature.onboarding.switcher.ServerSwitcherViewModel
+import org.hello.reader.ui.components.StatusBarScrim
 import org.hello.reader.ui.components.HelloGreeting
 import org.hello.reader.ui.components.ScreenTitle
 import org.hello.reader.ui.components.SectionHeader
@@ -101,9 +105,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import org.hello.reader.R
+import org.hello.reader.ui.components.HelloBottomSheet
 
 /** MIME types offered by the system picker; the importer still validates the actual file. */
-internal val ImportMimeTypes = arrayOf("application/epub+zip", "audio/*", "*/*")
+internal val ImportMimeTypes = arrayOf(
+    "application/epub+zip",
+    "application/pdf",
+    "application/vnd.comicbook+zip",
+    "application/x-cbz",
+    "application/zip",
+    "audio/*",
+    "*/*",
+)
 
 @Composable
 internal fun rememberImportLauncher(viewModel: LibraryViewModel): ManagedActivityResultLauncher<Array<String>, Uri?> =
@@ -112,13 +125,30 @@ internal fun rememberImportLauncher(viewModel: LibraryViewModel): ManagedActivit
     }
 
 /** Snackbar text for a failed import. */
-internal fun ImportEvent.Failed.message(context: Context): String =
-    unsupportedFileName?.let { context.getString(R.string.import_unsupported, it) } ?: context.getString(R.string.import_failed)
+internal fun ImportEvent.Failed.message(context: Context): String = when {
+    invalidFileName != null -> context.getString(R.string.import_invalid, invalidFileName)
+    unsupportedFileName != null -> context.getString(R.string.import_unsupported, unsupportedFileName)
+    error != null -> context.getString(error.messageRes)
+    else -> context.getString(R.string.import_failed)
+}
 
 /** Shows import results and refresh failures as snackbars while this screen is visible. */
 @Composable
-internal fun LibrarySnackbarEffects(viewModel: LibraryViewModel, refreshError: String?, snackbar: SnackbarHostState) {
+internal fun LibrarySnackbarEffects(
+    viewModel: LibraryViewModel,
+    refreshError: String?,
+    snackbar: SnackbarHostState,
+    refreshAppError: AppError? = null,
+    onSignIn: (() -> Unit)? = null,
+) {
     val context = LocalContext.current
+    val appErrorText = refreshAppError?.text()
+    LaunchedEffect(Unit) {
+        // E4: playback failures (e.g. started from a widget or the car) also show here.
+        org.hello.reader.core.error.PlaybackErrors.errors.collect { err ->
+            snackbar.showSnackbar(context.getString(err.messageRes))
+        }
+    }
     LaunchedEffect(viewModel) {
         viewModel.importEvents.collect { event ->
             when (event) {
@@ -127,14 +157,66 @@ internal fun LibrarySnackbarEffects(viewModel: LibraryViewModel, refreshError: S
             }
         }
     }
-    LaunchedEffect(refreshError) {
-        val message = refreshError ?: return@LaunchedEffect
+    LaunchedEffect(viewModel) {
+        viewModel.downloadErrors.collect { event ->
+            val message = context.getString(event.error.messageRes)
+            val actionLabel = when (event.error.recovery) {
+                ErrorRecovery.FREE_SPACE -> context.getString(R.string.free_space)
+                ErrorRecovery.RETRY -> context.getString(R.string.retry)
+                else -> null
+            }
+            val result = snackbar.showSnackbar(
+                message = message,
+                actionLabel = actionLabel,
+            )
+            if (result == SnackbarResult.ActionPerformed) {
+                when (event.error.recovery) {
+                    ErrorRecovery.FREE_SPACE -> {
+                        runCatching {
+                            context.startActivity(
+                                Intent(android.provider.Settings.ACTION_INTERNAL_STORAGE_SETTINGS).apply {
+                                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                                },
+                            )
+                        }
+                    }
+                    ErrorRecovery.RETRY -> {
+                        event.bookId?.let { id ->
+                            viewModel.retryDownload(id, event.format)
+                        }
+                    }
+                    else -> {}
+                }
+            }
+        }
+    }
+    LaunchedEffect(refreshError, refreshAppError) {
+        if (refreshError == null && refreshAppError == null) return@LaunchedEffect
+
+        val isSessionExpired = refreshAppError is AppError.Auth.SessionExpired
+        val message = when {
+            isSessionExpired -> appErrorText ?: context.getString(R.string.session_expired)
+            appErrorText != null -> context.getString(R.string.refresh_failed, appErrorText)
+            else -> context.getString(R.string.refresh_failed, refreshError)
+        }
+        val actionLabel = if (isSessionExpired) {
+            context.getString(R.string.sign_in)
+        } else {
+            context.getString(R.string.retry)
+        }
+
         val result = snackbar.showSnackbar(
-            context.getString(R.string.refresh_failed, message),
-            actionLabel = context.getString(R.string.retry),
+            message = message,
+            actionLabel = actionLabel,
         )
         viewModel.dismissError()
-        if (result == SnackbarResult.ActionPerformed) viewModel.refresh()
+        if (result == SnackbarResult.ActionPerformed) {
+            if (isSessionExpired) {
+                onSignIn?.invoke()
+            } else {
+                viewModel.refresh()
+            }
+        }
     }
 }
 
@@ -147,6 +229,7 @@ fun HomeScreen(
     onAddServer: () -> Unit,
     viewModel: LibraryViewModel,
     onOpenAudio: (Book) -> Unit = onOpenBook,
+    onResumeBook: (Book) -> Unit = onOpenBook,
     switcherViewModel: ServerSwitcherViewModel = viewModel(factory = ServerSwitcherViewModel.Factory),
     onOpenSeries: (String) -> Unit = {},
     onOpenCollection: (String) -> Unit = {},
@@ -160,7 +243,13 @@ fun HomeScreen(
     var showCustomizeShelves by rememberSaveable { mutableStateOf(false) }
     val snackbar = remember { SnackbarHostState() }
     val importLauncher = rememberImportLauncher(viewModel)
-    LibrarySnackbarEffects(viewModel, state.refreshError, snackbar)
+    LibrarySnackbarEffects(
+        viewModel = viewModel,
+        refreshError = state.refreshError,
+        snackbar = snackbar,
+        refreshAppError = state.refreshAppError,
+        onSignIn = onAddServer,
+    )
 
     val context = LocalContext.current
     val controller = remember(context, whatsNewController) {
@@ -239,7 +328,7 @@ fun HomeScreen(
                                         item(key = "continue-hero") {
                                             ContinueHeroCard(
                                                 item = hero,
-                                                onResume = { onOpenBook(hero.book) },
+                                                onResume = { onResumeBook(hero.book) },
                                                 onOpenDetails = { onOpenDetails(hero.book) },
                                                 modifier = Modifier.padding(horizontal = Spacing.Gutter),
                                             )
@@ -257,7 +346,7 @@ fun HomeScreen(
                                                 horizontalArrangement = Arrangement.spacedBy(Spacing.M),
                                             ) {
                                                 items(others, key = { it.book.id }) { item ->
-                                                    InProgressItem(item, onOpen = { onOpenBook(item.book) })
+                                                    InProgressItem(item, onOpen = { onResumeBook(item.book) })
                                                 }
                                             }
                                         }
@@ -508,6 +597,8 @@ fun HomeScreen(
                 }
             }
         }
+        // Keep scrolled content out from under the clock and status icons.
+        StatusBarScrim(Modifier.align(Alignment.TopCenter))
         SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter))
     }
 
@@ -570,7 +661,7 @@ fun CustomizeShelvesSheet(
     var workingShelves by remember(shelves) { mutableStateOf(shelves) }
     var editingShelfIndex by remember { mutableStateOf<Int?>(null) }
 
-    ModalBottomSheet(
+    HelloBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {
@@ -830,7 +921,7 @@ fun ShelfSelectionSheet(
         else items.filter { it.name.contains(searchQuery.trim(), ignoreCase = true) }
     }
 
-    ModalBottomSheet(
+    HelloBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
     ) {

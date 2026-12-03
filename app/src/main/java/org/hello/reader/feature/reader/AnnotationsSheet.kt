@@ -27,7 +27,6 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +54,7 @@ import org.hello.reader.ui.theme.parseColorOrNull
 import androidx.compose.ui.res.stringResource
 import org.hello.reader.R
 import org.hello.reader.ui.components.chapterLabel
+import org.hello.reader.ui.components.HelloBottomSheet
 
 private enum class SheetTab { CONTENTS, HIGHLIGHTS, BOOKMARKS }
 
@@ -80,7 +80,7 @@ fun AnnotationsSheet(
     val highlights = ordered.filter { it.type == AnnotationType.HIGHLIGHT }
     val bookmarks = ordered.filter { it.type == AnnotationType.BOOKMARK }
 
-    ModalBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
+    HelloBottomSheet(onDismissRequest = onDismiss, containerColor = MaterialTheme.colorScheme.surface) {
         Column(Modifier.fillMaxHeight(0.85f).navigationBarsPadding()) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(start = Spacing.Gutter, end = Spacing.XS),

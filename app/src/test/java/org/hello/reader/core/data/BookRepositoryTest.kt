@@ -1,5 +1,8 @@
 package org.hello.reader.core.data
 
+import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.hello.reader.core.database.entity.SyncCheckpointEntity
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
@@ -12,19 +15,29 @@ import org.hello.reader.testing.FakeSyncCheckpointDao
 import org.hello.reader.testing.InMemorySharedPreferences
 import org.hello.reader.testing.profile
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.rules.TemporaryFolder
 
 class BookRepositoryTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
 
     private lateinit var server: MockWebServer
     private lateinit var vault: SecurityVaultImpl
@@ -314,7 +327,7 @@ class BookRepositoryTest {
     }
 
     @Test
-    fun `syncBookPosition follows a newer server position without asking when local is already synced`() = runTest {
+    fun `a different newer cloud position requires a choice even when local is synced`() = runTest {
         vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
         val local = SyncCheckpoint(
             bookId = "b1",
@@ -339,9 +352,145 @@ class BookRepositoryTest {
 
         val result = repository.syncBookPosition("b1").getOrNull()
 
-        assertTrue(repository.pendingConflicts.value.isEmpty())
-        assertEquals("s-900", result?.activeSentenceId)
+        assertEquals("s-3", result?.activeSentenceId)
+        assertEquals("s-3", checkpointDao.getCheckpoint("b1", "s1", "u1")?.activeSentenceId)
+        assertEquals("s-900", repository.observePositionConflict("b1").first()?.remote?.activeSentenceId)
+
+        repository.resolveConflict("b1", useRemote = true)
+
+        assertEquals("s-900", checkpointDao.getCheckpoint("b1", "s1", "u1")?.activeSentenceId)
+        assertNull(repository.observePositionConflict("b1").first())
     }
+
+    @Test
+    fun `missing and invalid cloud timestamps do not make an old locator appear new`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val local = textCheckpoint()
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(local))
+
+        for (timestamp in listOf("", ", \"timestamp\":\"invalid\"")) {
+            server.enqueue(jsonResponse("""{"locator":{"href":"old.xhtml","locations":{"totalProgression":0.1}}$timestamp}"""))
+            val result = repository.syncBookPosition("b1").getOrThrow()
+
+            assertEquals(local, result)
+            assertTrue(repository.pendingConflicts.value.isEmpty())
+        }
+    }
+
+    @Test
+    fun `cloud timestamps support ISO strings and fractional Unix seconds`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        server.enqueue(jsonResponse("""{"locator":{"href":"chapter01.xhtml"},"updatedAt":"2024-01-01T00:00:00.123Z"}"""))
+        server.enqueue(jsonResponse("""{"locator":{"href":"chapter01.xhtml"},"timestamp":1704067201.25}"""))
+
+        assertEquals(1_704_067_200_123L, repository.syncBookPosition("b1").getOrThrow()?.updatedAt)
+        assertEquals(1_704_067_201_250L, repository.syncBookPosition("b1").getOrThrow()?.updatedAt)
+        assertTrue(repository.pendingConflicts.value.isEmpty())
+    }
+
+    @Test
+    fun `keeping the device position uploads it with a timestamp after the cloud position`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val local = textCheckpoint()
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(local))
+        server.enqueue(jsonResponse("""{"locator":{"href":"old.xhtml","locations":{"totalProgression":0.1}},"timestamp":2}"""))
+        server.enqueue(jsonResponse("{}"))
+        repository.syncBookPosition("b1").getOrThrow()
+
+        repository.resolveConflict("b1", useRemote = false)
+
+        assertEquals("GET", server.takeRequest().method)
+        val post = server.takeRequest()
+        assertEquals("POST", post.method)
+        val posted = post.body.readUtf8()
+        assertTrue(posted.contains("chapter01.xhtml"))
+        assertTrue(posted.contains(""""timestamp":2001"""))
+        val saved = checkpointDao.getCheckpoint("b1", "s1", "u1")
+        assertEquals(local.activeSentenceId, saved?.activeSentenceId)
+        assertEquals(false, saved?.isDirty)
+        assertNull(repository.observePositionConflict("b1").first())
+    }
+
+    @Test
+    fun `unchanged checkpoint retains its timestamp and skips upload`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val local = textCheckpoint()
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(local))
+        server.enqueue(jsonResponse("{}"))
+
+        repository.saveCheckpoint(local.copy(updatedAt = 700L, isDirty = true))
+
+        assertEquals(local, checkpointDao.getCheckpoint("b1", "s1", "u1")?.toDomain())
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
+    fun `only the active account can view and resolve its own conflict`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        vault.saveProfile(profile("s2", baseUrl = baseUrl, userId = "u2", isActive = false))
+        val local = textCheckpoint()
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(local))
+        server.enqueue(jsonResponse("""{"locator":{"href":"cloud.xhtml","locations":{"totalProgression":0.8}},"timestamp":2}"""))
+        repository.syncBookPosition("b1").getOrThrow()
+
+        vault.setActiveProfile("s2")
+        assertNull(repository.observePositionConflict("b1").first())
+        assertNull(repository.resolveConflict("b1", useRemote = true))
+        assertNull(checkpointDao.getCheckpoint("b1", "s2", "u2"))
+
+        vault.setActiveProfile("s1")
+        assertEquals("cloud.xhtml", repository.observePositionConflict("b1").first()?.remote?.readingCfi)
+    }
+
+    @Test
+    fun `an in-flight cloud response cannot replace a newly saved page`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val local = textCheckpoint()
+        checkpointDao.upsertCheckpoint(SyncCheckpointEntity.fromDomain(local))
+        val pullStarted = CountDownLatch(1)
+        val finishPull = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method == "GET") {
+                    pullStarted.countDown()
+                    check(finishPull.await(10, TimeUnit.SECONDS))
+                    return jsonResponse("""{"locator":{"href":"chapter01.xhtml","locations":{"fragments":["previous-page"],"totalProgression":0.201}},"timestamp":2}""")
+                }
+                return jsonResponse("{}")
+            }
+        }
+        val sync = async { repository.syncBookPosition("b1").getOrThrow() }
+        try {
+            assertTrue(withContext(Dispatchers.IO) { pullStarted.await(10, TimeUnit.SECONDS) })
+            val save = async { repository.saveCheckpoint(local.copy(activeSentenceId = "next-page", progressPercent = 20.5f)) }
+            val saved = checkpointDao.observeCheckpoint("b1", "s1", "u1").first { it?.activeSentenceId == "next-page" }
+            assertEquals(true, saved?.isDirty)
+            finishPull.countDown()
+            assertEquals("next-page", sync.await()?.activeSentenceId)
+            save.await()
+
+            assertEquals("next-page", checkpointDao.getCheckpoint("b1", "s1", "u1")?.activeSentenceId)
+            assertEquals(2, server.requestCount)
+            assertEquals("GET", server.takeRequest().method)
+            assertTrue(server.takeRequest().body.readUtf8().contains("next-page"))
+        } finally {
+            finishPull.countDown()
+        }
+    }
+
+    private fun textCheckpoint() = SyncCheckpoint(
+        bookId = "b1",
+        serverId = "s1",
+        userId = "u1",
+        readingCfi = "chapter01.xhtml",
+        chapterIndex = 0,
+        chapterTitle = null,
+        audioPositionMs = 0L,
+        totalDurationMs = 0L,
+        progressPercent = 20f,
+        activeSentenceId = "here",
+        updatedAt = 500L,
+    )
 
     @Test
     fun `a resolved conflict is not asked about again on the next sync`() = runTest {
@@ -1140,7 +1289,7 @@ class BookRepositoryTest {
                 api = api,
                 jobProfile = activeProfile,
             )
-            assertEquals(androidx.work.ListenableWorker.Result.failure(), failedResult)
+            assertTrue("Expected Result.Failure", failedResult is androidx.work.ListenableWorker.Result.Failure)
             val afterFail = bookDao.getBookById("b1", "s1", "u1")!!
             assertEquals(DownloadStatus.DOWNLOADED, afterFail.downloadStatus)
             assertEquals(existingEpubPath, afterFail.localFilePath)
@@ -1245,5 +1394,151 @@ class BookRepositoryTest {
         assertEquals("reading", updatedBook.readingStatus)
         assertEquals("Reading", updatedBook.readingStatusLabel)
         assertEquals("reading-uuid", updatedBook.statusUuid)
+    }
+
+    @Test
+    fun `removeDownload with unsafe id skips recursive delete, preserves sentinel file, and cleans DB`() = runTest {
+        val rootDir = tempFolder.newFolder("repo_test")
+        val protectedDir = File(rootDir, "protected_data").apply { mkdirs() }
+        val sentinelFile = File(protectedDir, "sentinel.txt").apply { writeText("DO_NOT_DELETE") }
+        File(rootDir, "servers/s1/books").mkdirs()
+        val downloadDao = org.hello.reader.testing.FakeBookDownloadDao()
+
+        val repoWithFiles = BookRepository(
+            api = NetworkModule.storytellerApi(NetworkModule.okHttpClient(ServerAuthInterceptor({ vault.activeProfile.value }) {}, enableLogging = false)),
+            bookDao = bookDao,
+            checkpointDao = checkpointDao,
+            vault = vault,
+            seriesDao = seriesDao,
+            collectionDao = collectionDao,
+            clock = { 1_000L },
+            filesDir = rootDir,
+            downloadDao = downloadDao,
+        )
+
+        // servers/s1/books/../../../protected_data targets protectedDir outside servers/
+        val unsafeBook = org.hello.reader.core.model.Book(
+            id = "../../../protected_data",
+            serverId = "s1",
+            userId = "u1",
+            title = "Unsafe Book",
+            authors = emptyList(),
+            narrators = emptyList(),
+            tags = emptyList(),
+            coverUrl = null,
+            description = null,
+            mediaType = BookMediaType.EBOOK_ONLY,
+            durationSeconds = 0L,
+            totalChapters = 1,
+            downloadStatus = DownloadStatus.DOWNLOADED,
+            downloadProgress = 1.0f,
+            localFilePath = null,
+            localAudioPath = null,
+            sha256Checksum = null,
+            createdAt = 100L,
+            lastOpenedAt = 100L,
+        )
+
+        bookDao.upsertBooks(
+            listOf(
+                org.hello.reader.core.database.entity.BookEntity(
+                    id = unsafeBook.id,
+                    serverId = unsafeBook.serverId,
+                    userId = unsafeBook.userId,
+                    title = unsafeBook.title,
+                    authors = "",
+                    narrators = "",
+                    tags = "",
+                    coverUrl = null,
+                    description = null,
+                    mediaType = unsafeBook.mediaType,
+                    durationSeconds = 0L,
+                    totalChapters = 1,
+                    downloadStatus = DownloadStatus.DOWNLOADED,
+                    downloadProgress = 1.0f,
+                    localFilePath = null,
+                    localAudioPath = null,
+                    createdAt = 100L,
+                    lastOpenedAt = 100L,
+                ),
+            ),
+        )
+
+        repoWithFiles.removeDownload(unsafeBook, format = null)
+
+        // Verify protected directory and sentinel file survived
+        assertTrue("Protected directory must not be deleted by unsafe path resolution", protectedDir.exists())
+        assertTrue("Sentinel file must not be deleted by unsafe path resolution", sentinelFile.exists())
+        assertEquals("DO_NOT_DELETE", sentinelFile.readText())
+
+        // Verify DB rows were cleared
+        val updated = bookDao.getBookById(unsafeBook.id, unsafeBook.serverId, unsafeBook.userId)
+        assertEquals(DownloadStatus.NOT_DOWNLOADED, updated?.downloadStatus)
+    }
+
+    @Test
+    fun `SU4 removeDownload never deletes a legacy path outside the app folders`() = runTest {
+        val rootDir = tempFolder.newFolder("su4_files")
+        val precious = tempFolder.newFolder("su4_precious").also { File(it, "keep.txt").writeText("k") }
+        val insideFile = File(rootDir, "books/inside.epub").apply { parentFile!!.mkdirs(); writeText("x") }
+        val repo = BookRepository(
+            api = NetworkModule.storytellerApi(NetworkModule.okHttpClient(ServerAuthInterceptor({ vault.activeProfile.value }) {}, enableLogging = false)),
+            bookDao = bookDao,
+            checkpointDao = checkpointDao,
+            vault = vault,
+            seriesDao = seriesDao,
+            collectionDao = collectionDao,
+            clock = { 1_000L },
+            filesDir = rootDir,
+            downloadDao = org.hello.reader.testing.FakeBookDownloadDao(),
+        )
+        fun book(path: String) = org.hello.reader.core.model.Book(
+            id = "b-su4", serverId = "s1", userId = "u1", title = "T",
+            authors = emptyList(), narrators = emptyList(), tags = emptyList(),
+            coverUrl = null, description = null, mediaType = BookMediaType.EBOOK_ONLY,
+            durationSeconds = 0L, totalChapters = 1, downloadStatus = DownloadStatus.DOWNLOADED,
+            downloadProgress = 1f, localFilePath = path, localAudioPath = null,
+            sha256Checksum = null, createdAt = 0L, lastOpenedAt = 0L,
+        )
+
+        repo.removeDownload(book(precious.path), BookMediaType.EBOOK_ONLY)
+        assertTrue("outside path must survive", File(precious, "keep.txt").exists())
+
+        repo.removeDownload(book(insideFile.path), BookMediaType.EBOOK_ONLY)
+        assertFalse("inside path is still deleted", insideFile.exists())
+    }
+
+    @Test
+    fun `E5 a rating that fails to push stays unsynced, survives a refresh, and is retried`() = runTest {
+        vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
+        val uuid = "0b6f2c1e-8a4d-4c3b-9f1e-2d7a5b8c9e01" // uuid ids skip the lookup call
+        bookDao.upsertBooks(listOf(org.hello.reader.core.database.entity.BookEntity(
+            id = uuid, serverId = "s1", userId = "u1", title = "T", authors = "A",
+            narrators = "", coverUrl = null, description = null, mediaType = BookMediaType.EBOOK_ONLY,
+            durationSeconds = 0L, totalChapters = 1, downloadStatus = DownloadStatus.NOT_DOWNLOADED, downloadProgress = 0f,
+            localFilePath = null, localAudioPath = null, sha256Checksum = null, tags = "", createdAt = 0L,
+            lastOpenedAt = null, rating = 2f,
+        )))
+
+        // The server is down: the push fails, the rating stays local and unsynced.
+        server.enqueue(MockResponse().setResponseCode(503))
+        repository.setBookRating(uuid, 5f)
+        bookDao.getBookById(uuid, "s1", "u1")!!.let {
+            assertEquals(5f, it.rating)
+            assertTrue("marked unsynced", it.ratingDirty)
+        }
+
+        // A metadata update from the server must not overwrite the unsynced rating.
+        bookDao.updateBookMetadata(uuid, "s1", "u1", null, null, null, null, rating = 2f, externalRatings = null)
+        assertEquals(5f, bookDao.getBookById(uuid, "s1", "u1")!!.rating)
+
+        // Server is back: the retry pushes it and clears the flag.
+        server.enqueue(MockResponse().setResponseCode(204))
+        repository.pushDirtyRatings()
+        server.takeRequest() // the failed attempt
+        val retry = server.takeRequest()
+        assertEquals("/api/v2/books/$uuid/rating", retry.path)
+        assertTrue(retry.body.readUtf8().contains("5"))
+        assertFalse("synced after retry", bookDao.getBookById(uuid, "s1", "u1")!!.ratingDirty)
     }
 }

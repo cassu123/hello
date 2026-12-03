@@ -1,33 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
-<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+<!--
+    Home screen widget placeholder layout inflated by RemoteViews on the launcher.
+    Overdraw warning is a false positive because no app activity theme paints behind
+    the widget on the launcher home screen. UseCompatTextViewDrawableXml is ignored
+    because framework RemoteViews requires standard android: compound drawable attributes.
+-->
+<TextView xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="@android:color/white"
-    android:padding="16dp">
+    android:gravity="center"
+    android:padding="16dp"
+    android:drawableTop="@drawable/ic_book_widget_placeholder"
+    android:drawablePadding="8dp"
+    android:drawableTint="#888888"
+    android:text="@string/widget_downloaded_books_name"
+    android:textColor="#333333"
+    android:textSize="14sp"
+    android:textStyle="bold"
+    tools:ignore="Overdraw,UseCompatTextViewDrawableXml" />
 
-    <LinearLayout
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:layout_gravity="center"
-        android:gravity="center"
-        android:orientation="vertical">
 
-        <ImageView
-            android:layout_width="36dp"
-            android:layout_height="36dp"
-            android:contentDescription="@null"
-            android:src="@drawable/ic_book"
-            android:tint="#888888"
-            tools:ignore="UseAppTint" />
-
-        <TextView
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:text="@string/widget_downloaded_books_name"
-            android:textColor="#333333"
-            android:textSize="14sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-</FrameLayout>
