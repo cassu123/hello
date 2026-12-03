@@ -371,6 +371,9 @@
     <string name="whats_new_v11_item_2">Guided Panels steps through tall and wide panels, groups tiny panels, and adapts zoom to your screen</string>
     <string name="whats_new_v11_item_3">Reads ACBF and EPUB 3 publisher panel layouts directly when included in a book</string>
     <string name="whats_new_v11_item_4">Improved panel detection, confidence fallback to full page, and reading order for staggered layouts and spreads</string>
+    <string name="whats_new_v12_item_1">Books reopen in whichever reading or listening mode you were last using</string>
+    <string name="whats_new_v12_item_2">Asks whether to keep your device or server spot when they differ after a pause</string>
+    <string name="whats_new_v12_item_3">Saves your reading and listening spot reliably when leaving or pausing the app</string>
     <string name="privacy_login_notice">Hello Reader connects directly to your Storyteller server. Your credentials and reading data are never tracked, shared, or processed by us.</string>
     <string name="action_close">Close</string>
     <string name="custom_day_theme_name">Custom Day</string>
