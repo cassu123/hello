@@ -94,4 +94,5 @@ Bundled fonts (Literata, Atkinson Hyperlegible, Inter, OpenDyslexic, Google Sans
 - **Plain http on your home network** (private IPs, `localhost`, `*.local`, `*.home.arpa`, `*.internal`, Tailscale) is allowed, with a notice.
 - **Plain http to an internet address** needs your explicit consent first. Until you tick the warning, Hello sends nothing to that server: no password, no login token, not even a status check. You can withdraw consent any time in Settings, and a major app update asks again.
 - Hello never follows a redirect from https to http, and never trusts certificates installed by other apps on your phone.
+- **Trusted media controllers:** Only Hello itself, the system media notification, Android Auto, and system-trusted controllers can browse your library, run voice searches, or choose which book plays; other apps only receive basic transport controls (play, pause, seek, and skip).
 - Crash reports stay on your phone unless you choose to share one (Settings > About).

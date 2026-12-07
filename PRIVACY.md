@@ -26,6 +26,7 @@ The developers of Hello Reader do not operate analytics servers, user tracking d
 - **Camera (`android.permission.CAMERA`):** Used solely for scanning QR codes during server connection setup. Optical barcode scanning runs on-device using the Google ML Kit Barcode Scanning SDK (`com.google.mlkit:barcode-scanning`). Camera frames are processed in memory and are not stored or transmitted. As documented by Google, the ML Kit library may transmit diagnostic and usage metrics to Google.
 - **No Storage Permission Requested:** The app does not request Android storage permissions (`READ_EXTERNAL_STORAGE` or `MANAGE_EXTERNAL_STORAGE`). Importing books utilizes the Android system file picker (Storage Access Framework), which runs as a system process and grants the app temporary read access only to the file you select.
 - **Media Playback (`android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK`):** Used to maintain audio narration playback when the screen is turned off or while switching apps.
+- **Background Downloads (`android.permission.FOREGROUND_SERVICE_DATA_SYNC`):** Used to allow queued book and audiobook downloads to continue cleanly in the background.
 - **Notifications (`android.permission.POST_NOTIFICATIONS`):** Used to display playback controls in the system notification shade and to indicate book download progress.
 - **Network (`android.permission.INTERNET`, `android.permission.ACCESS_NETWORK_STATE`):** Used to communicate with your configured Storyteller server and the dictionary lookup endpoint.
 
