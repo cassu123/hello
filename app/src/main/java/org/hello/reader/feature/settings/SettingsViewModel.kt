@@ -11,6 +11,7 @@ import androidx.lifecycle.viewmodel.viewModelFactory
 import org.hello.reader.app.appContainer
 import org.hello.reader.core.data.ReaderPreferencesRepository
 import org.hello.reader.core.database.dao.BookDao
+import org.hello.reader.core.model.PlaybackSkipLengths
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
 import org.hello.reader.core.model.ServerProfile
@@ -107,6 +108,19 @@ class SettingsViewModel(
         }
     }
 
+    /** Steps skip-back duration by [delta] seconds, clamped to 5–120 s. */
+    fun stepSkipBack(delta: Int) {
+        updateSettings { it.copy(skipBackSeconds = stepSkipSeconds(it.skipBackSeconds, delta)) }
+    }
+
+    /** Steps skip-forward duration by [delta] seconds, clamped to 5–120 s. */
+    fun stepSkipForward(delta: Int) {
+        updateSettings { it.copy(skipForwardSeconds = stepSkipSeconds(it.skipForwardSeconds, delta)) }
+    }
+
+    private fun stepSkipSeconds(current: Int, delta: Int): Int =
+        PlaybackSkipLengths.clamp(PlaybackSkipLengths.clamp(current) + delta)
+
     fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
         val repo = preferencesRepository ?: return
         viewModelScope.launch {
@@ -185,6 +199,9 @@ class SettingsViewModel(
     companion object {
         const val MIN_SPEED = 0.5f
         const val MAX_SPEED = 3.5f
+        const val MIN_SKIP_SECONDS = PlaybackSkipLengths.MIN_SECONDS
+        const val MAX_SKIP_SECONDS = PlaybackSkipLengths.MAX_SECONDS
+        const val SKIP_STEP_SECONDS = PlaybackSkipLengths.STEP_SECONDS
 
         val Factory = viewModelFactory {
             initializer {

@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -42,6 +43,8 @@ import androidx.glance.layout.height
 import androidx.glance.layout.padding
 import androidx.glance.layout.size
 import androidx.glance.layout.width
+import androidx.glance.semantics.contentDescription
+import androidx.glance.semantics.semantics
 import androidx.glance.state.PreferencesGlanceStateDefinition
 import androidx.glance.text.FontWeight
 import androidx.glance.text.Text
@@ -49,14 +52,16 @@ import androidx.glance.text.TextStyle
 import androidx.glance.unit.ColorProvider
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.hello.reader.R
 import org.hello.reader.app.HelloApplication
 import org.hello.reader.app.MainActivity
 import org.hello.reader.core.engine.audio.NowPlaying
+import org.hello.reader.core.model.PlaybackSkipLengths
 
 /** What the Now Playing widget shows: the live audio session if there is one, else the continue-reading book (paused). */
-data class NowPlayingWidgetData(
+internal data class NowPlayingWidgetData(
     val bookId: String?,
     val title: String,
     val author: String,
@@ -68,15 +73,21 @@ data class NowPlayingWidgetData(
     val hasAudio: Boolean,
     val isEInk: Boolean,
     val isEmpty: Boolean,
+    val skipLengths: PlaybackSkipLengths,
 ) {
     companion object {
-        val EMPTY = NowPlayingWidgetData(null, "", "", null, null, 0f, 1f, false, false, false, true)
+        val EMPTY = NowPlayingWidgetData(null, "", "", null, null, 0f, 1f, false, false, false, true, PlaybackSkipLengths.DEFAULT)
 
         /**
          * Pure mapping, unit-tested. A live session wins over the continue-reading fallback;
          * the fallback only counts when it has audio (this is a player widget).
          */
-        fun from(live: NowPlaying?, fallback: ContinueReadingWidgetData, cover: Bitmap?): NowPlayingWidgetData = when {
+        fun from(
+            live: NowPlaying?,
+            fallback: ContinueReadingWidgetData,
+            cover: Bitmap?,
+            skipLengths: PlaybackSkipLengths = PlaybackSkipLengths.DEFAULT,
+        ): NowPlayingWidgetData = when {
             live != null -> NowPlayingWidgetData(
                 bookId = live.book.id,
                 title = live.book.title,
@@ -89,6 +100,7 @@ data class NowPlayingWidgetData(
                 hasAudio = true,
                 isEInk = fallback.isEInk,
                 isEmpty = false,
+                skipLengths = skipLengths,
             )
             !fallback.isEmpty && fallback.hasAudio -> NowPlayingWidgetData(
                 bookId = fallback.bookId,
@@ -102,8 +114,9 @@ data class NowPlayingWidgetData(
                 hasAudio = true,
                 isEInk = fallback.isEInk,
                 isEmpty = false,
+                skipLengths = skipLengths,
             )
-            else -> EMPTY.copy(isEInk = fallback.isEInk)
+            else -> EMPTY.copy(isEInk = fallback.isEInk, skipLengths = skipLengths)
         }
 
         /** Hides blank chapter labels and fallbacks that are just the book's internal id (e.g. "local b18e…"). */
@@ -123,7 +136,7 @@ data class NowPlayingWidgetData(
 
 /**
  * Home-screen "Now Playing" audio widget (Jetpack Glance).
- * Small: cover + play/pause. Wide: cover, title, -30s, play/pause, +30s.
+ * Small: cover + play/pause. Wide: cover, title, and transport controls.
  * Large: adds chapter, progress bar and playback speed.
  * Shares opacity/theme config, the glass background and the play/pause action with the other widgets.
  */
@@ -133,8 +146,10 @@ class NowPlayingWidget : GlanceAppWidget() {
 
     companion object {
         val SMALL = DpSize(110.dp, 50.dp)
-        val WIDE = DpSize(250.dp, 80.dp)
-        val LARGE = DpSize(250.dp, 170.dp)
+        // Padded AppWidgetHostView cells (~8 dp per edge) leave ~234x64 dp inside a 250x80 dp
+        // host slot and ~234x154 dp inside 250x170 dp, so keep responsive floors within them.
+        val WIDE = DpSize(228.dp, 64.dp)
+        val LARGE = DpSize(228.dp, 150.dp)
     }
 
     override val sizeMode: SizeMode = SizeMode.Responsive(setOf(SMALL, WIDE, LARGE))
@@ -143,6 +158,8 @@ class NowPlayingWidget : GlanceAppWidget() {
         val fallback = ContinueReadingWidgetUpdater.loadWidgetData(context)
         val app = context.applicationContext as? HelloApplication
         val live = app?.container?.playbackSession?.nowPlaying?.value
+        val skipLengthsFlow = app?.container?.readerPreferencesRepository?.playbackSkipLengths
+        val initialSkipLengths = skipLengthsFlow?.first() ?: PlaybackSkipLengths.DEFAULT
         val cover = when {
             live == null -> null
             live.book.id == fallback.bookId -> fallback.coverBitmap
@@ -154,14 +171,15 @@ class NowPlayingWidget : GlanceAppWidget() {
                 null // no cover: the placeholder is shown
             }
         }
-        val initial = NowPlayingWidgetData.from(live, fallback, cover)
+        val initial = NowPlayingWidgetData.from(live, fallback, cover, initialSkipLengths)
         val liveFlow = app?.container?.playbackSession?.nowPlaying?.let(WidgetLivePlayback::throttled)
 
         provideContent {
             val current = liveFlow?.collectAsState(initial = WidgetLivePlayback.bucket(live))?.value
+            val skipLengths = skipLengthsFlow?.collectAsState(initial = initialSkipLengths)?.value ?: initialSkipLengths
             // A newly started book has no pre-loaded cover yet: placeholder until the next session.
             val liveCover = if (current?.book?.id == initial.bookId) initial.coverBitmap else null
-            val data = if (liveFlow == null) initial else NowPlayingWidgetData.from(current, fallback, liveCover)
+            val data = if (liveFlow == null) initial else NowPlayingWidgetData.from(current, fallback, liveCover, skipLengths)
             val prefs = currentState<Preferences>()
             val opacity = prefs.resolveOpacity()
             val themeMode = prefs.resolveThemeMode()
@@ -186,26 +204,31 @@ class NowPlayingWidget : GlanceAppWidget() {
     }
 }
 
+/** Existing pinned widgets store this callback name, including the original `30` suffix. */
 class SkipBack30Action : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        val app = context.applicationContext as? HelloApplication ?: return
-        withContext(Dispatchers.Main) {
-            // MediaController must be called on the main thread (Glance actions run off it).
-            if (app.container.playbackSession.hasActivePlayback()) app.container.playbackSession.skipBy(-30_000L)
-        }
-        ContinueReadingWidgetUpdater.updateImmediately(context)
+        skipFromWidget(context, forward = false)
     }
 }
 
+/** Existing pinned widgets store this callback name, including the original `30` suffix. */
 class SkipForward30Action : ActionCallback {
     override suspend fun onAction(context: Context, glanceId: GlanceId, parameters: ActionParameters) {
-        val app = context.applicationContext as? HelloApplication ?: return
-        withContext(Dispatchers.Main) {
-            // MediaController must be called on the main thread (Glance actions run off it).
-            if (app.container.playbackSession.hasActivePlayback()) app.container.playbackSession.skipBy(30_000L)
-        }
-        ContinueReadingWidgetUpdater.updateImmediately(context)
+        skipFromWidget(context, forward = true)
     }
+}
+
+private suspend fun skipFromWidget(context: Context, forward: Boolean) {
+    val app = context.applicationContext as? HelloApplication ?: return
+    val lengths = app.container.readerPreferencesRepository.playbackSkipLengths.first()
+    withContext(Dispatchers.Main) {
+        // Glance callbacks run off Main, where MediaController cannot be called.
+        val playback = app.container.playbackSession
+        if (playback.hasActivePlayback()) {
+            playback.skipBy(if (forward) lengths.forwardMs else -lengths.backMs)
+        }
+    }
+    ContinueReadingWidgetUpdater.updateImmediately(context)
 }
 
 private fun openBookIntent(context: Context, bookId: String?): Intent =
@@ -260,13 +283,13 @@ private fun Cover(context: Context, data: NowPlayingWidgetData, width: androidx.
 
 @Composable
 private fun ControlButton(
-    context: Context,
     data: NowPlayingWidgetData,
     iconRes: Int,
-    descRes: Int,
-    size: androidx.compose.ui.unit.Dp,
+    description: String,
+    size: Dp,
     primary: Boolean,
     action: androidx.glance.action.Action,
+    seconds: Int? = null,
 ) {
     val bg = when {
         data.isEInk -> ColorProvider(if (primary) Color.Black else Color.White)
@@ -279,37 +302,61 @@ private fun ControlButton(
         else -> GlanceTheme.colors.onSecondaryContainer
     }
     Box(
-        modifier = GlanceModifier.size(size).cornerRadius(size / 2).background(bg).clickable(action),
+        modifier = GlanceModifier.size(size).cornerRadius(size / 2).background(bg).clickable(action)
+            .semantics { contentDescription = description },
         contentAlignment = Alignment.Center,
     ) {
         Image(
             provider = ImageProvider(iconRes),
-            contentDescription = context.getString(descRes),
-            modifier = GlanceModifier.size(size * 0.5f),
+            contentDescription = null,
+            modifier = GlanceModifier.size(size * if (seconds == null) 0.5f else 0.78f),
             colorFilter = ColorFilter.tint(fg),
         )
+        if (seconds != null) {
+            val labelSize = when {
+                seconds >= 100 -> 7.sp
+                size >= 34.dp -> 9.sp
+                else -> 8.sp
+            }
+            Text(
+                text = seconds.toString(),
+                modifier = GlanceModifier.padding(top = 2.dp),
+                style = TextStyle(color = fg, fontSize = labelSize, fontWeight = FontWeight.Bold),
+                maxLines = 1,
+            )
+        }
     }
 }
 
 @Composable
 private fun PlayPause(context: Context, data: NowPlayingWidgetData, size: androidx.compose.ui.unit.Dp) {
     ControlButton(
-        context, data,
+        data,
         iconRes = if (data.isPlaying) R.drawable.ic_pause else R.drawable.ic_play_arrow,
-        descRes = if (data.isPlaying) R.string.pause else R.string.play,
+        description = context.getString(if (data.isPlaying) R.string.pause else R.string.play),
         size = size, primary = true,
         action = actionRunCallback<TogglePlayPauseAction>(),
     )
 }
 
 @Composable
-private fun TransportRow(context: Context, data: NowPlayingWidgetData, playSize: androidx.compose.ui.unit.Dp) {
+private fun TransportRow(context: Context, data: NowPlayingWidgetData, playSize: Dp) {
+    val (back, forward) = data.skipLengths
+    val skipSize = (playSize - 2.dp).coerceAtLeast(25.dp)
     Row(verticalAlignment = Alignment.CenterVertically) {
-        ControlButton(context, data, R.drawable.ic_replay_30, R.string.rewind_30s, playSize * 0.8f, false, actionRunCallback<SkipBack30Action>())
+        ControlButton(
+            data, R.drawable.ic_replay,
+            context.resources.getQuantityString(R.plurals.skip_back_seconds, back, back),
+            skipSize, primary = false, action = actionRunCallback<SkipBack30Action>(), seconds = back,
+        )
         Spacer(GlanceModifier.width(10.dp))
         PlayPause(context, data, playSize)
         Spacer(GlanceModifier.width(10.dp))
-        ControlButton(context, data, R.drawable.ic_forward_30, R.string.forward_30s, playSize * 0.8f, false, actionRunCallback<SkipForward30Action>())
+        ControlButton(
+            data, R.drawable.ic_forward,
+            context.resources.getQuantityString(R.plurals.skip_forward_seconds, forward, forward),
+            skipSize, primary = false, action = actionRunCallback<SkipForward30Action>(), seconds = forward,
+        )
     }
 }
 
@@ -344,51 +391,51 @@ private fun NowPlayingSmall(context: Context, data: NowPlayingWidgetData) {
 @Composable
 private fun NowPlayingWide(context: Context, data: NowPlayingWidgetData, opacity: Float) {
     Row(
-        modifier = GlanceModifier.fillMaxSize().padding(10.dp),
+        modifier = GlanceModifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        val h = (LocalSize.current.height - 20.dp).coerceIn(50.dp, 110.dp)
+        val h = (LocalSize.current.height - 8.dp).coerceIn(48.dp, 110.dp)
         Cover(context, data, h * 2 / 3, h)
-        Spacer(GlanceModifier.width(12.dp))
+        Spacer(GlanceModifier.width(10.dp))
         Column(modifier = GlanceModifier.defaultWeight()) {
             Text(
                 text = data.title, maxLines = 1,
-                style = TextStyle(color = textColor(data), fontSize = 14.sp, fontWeight = FontWeight.Bold),
+                style = TextStyle(color = textColor(data), fontSize = 12.sp, fontWeight = FontWeight.Bold),
             )
             Text(
                 text = data.author, maxLines = 1,
-                style = TextStyle(color = mutedColor(data, opacity), fontSize = 12.sp),
+                style = TextStyle(color = mutedColor(data, opacity), fontSize = 10.sp),
             )
-            Spacer(GlanceModifier.height(6.dp))
-            TransportRow(context, data, 38.dp)
+            Spacer(GlanceModifier.height(1.dp))
+            TransportRow(context, data, 27.dp)
         }
     }
 }
 
 @Composable
 private fun NowPlayingLarge(context: Context, data: NowPlayingWidgetData, opacity: Float) {
-    Column(modifier = GlanceModifier.fillMaxSize().padding(12.dp)) {
+    Column(modifier = GlanceModifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 8.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = GlanceModifier.fillMaxWidth()) {
-            Cover(context, data, 64.dp, 96.dp)
+            Cover(context, data, 48.dp, 72.dp)
             Spacer(GlanceModifier.width(12.dp))
             Column(modifier = GlanceModifier.defaultWeight()) {
                 Text(
                     text = data.title, maxLines = 2,
-                    style = TextStyle(color = textColor(data), fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    style = TextStyle(color = textColor(data), fontSize = 14.sp, fontWeight = FontWeight.Bold),
                 )
                 Text(
                     text = data.author, maxLines = 1,
-                    style = TextStyle(color = mutedColor(data, opacity), fontSize = 12.sp),
+                    style = TextStyle(color = mutedColor(data, opacity), fontSize = 11.sp),
                 )
                 data.chapter?.let {
                     Text(
                         text = it, maxLines = 1,
-                        style = TextStyle(color = mutedColor(data, opacity), fontSize = 12.sp),
+                        style = TextStyle(color = mutedColor(data, opacity), fontSize = 11.sp),
                     )
                 }
             }
         }
-        Spacer(GlanceModifier.height(10.dp))
+        Spacer(GlanceModifier.height(4.dp))
         Row(verticalAlignment = Alignment.CenterVertically, modifier = GlanceModifier.fillMaxWidth()) {
             LinearProgressIndicator(
                 progress = data.progress,
@@ -402,9 +449,9 @@ private fun NowPlayingLarge(context: Context, data: NowPlayingWidgetData, opacit
                 style = TextStyle(color = mutedColor(data, opacity), fontSize = 12.sp, fontWeight = FontWeight.Medium),
             )
         }
-        Spacer(GlanceModifier.height(10.dp))
+        Spacer(GlanceModifier.height(4.dp))
         Row(modifier = GlanceModifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-            TransportRow(context, data, 46.dp)
+            TransportRow(context, data, 36.dp)
         }
     }
 }

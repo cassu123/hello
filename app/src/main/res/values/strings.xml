@@ -324,7 +324,7 @@
     <string name="privacy_policy">Privacy Policy</string>
     <string name="privacy_policy_hint">Zero data collection, no telemetry, direct-to-server</string>
     <string name="open_source_licenses">Open Source Licenses</string>
-    <string name="open_source_licenses_hint">Open source notices, font licenses &amp; disclaimer</string>
+    <string name="open_source_licenses_hint">GPLv3 source, open source notices &amp; font licenses</string>
     <string name="whats_new">What\'s New</string>
     <string name="whats_new_version_title">What\'s New in %1$s</string>
     <string name="whats_new_subtitle">Recent updates and improvements</string>
@@ -374,6 +374,10 @@
     <string name="whats_new_v12_item_1">Books reopen in whichever reading or listening mode you were last using</string>
     <string name="whats_new_v12_item_2">Asks whether to keep your device or server spot when they differ after a pause</string>
     <string name="whats_new_v12_item_3">Saves your reading and listening spot reliably when leaving or pausing the app</string>
+    <string name="whats_new_v13_item_1">Play books by voice with Google Assistant ("Okay Google, play a book on Hello") and search your library in Android Auto</string>
+    <string name="whats_new_v13_item_2">Configure Skip back and Skip forward intervals (5–120 s) in Settings, synced across the reader, notification, mini-player, and Now Playing widget</string>
+    <string name="whats_new_v13_item_3">Tap the audio progress bar to switch between chapter and book remaining time and progress</string>
+    <string name="whats_new_v13_item_4">Holds your page when turning off narration while paused, returns to your open book from widget taps, and restricts media selection to trusted controllers</string>
     <string name="privacy_login_notice">Hello Reader connects directly to your Storyteller server. Your credentials and reading data are never tracked, shared, or processed by us.</string>
     <string name="action_close">Close</string>
     <string name="custom_day_theme_name">Custom Day</string>
@@ -384,6 +388,15 @@
     <string name="narration_speed">Narration speed</string>
     <string name="slower">Slower</string>
     <string name="faster">Faster</string>
+    <string name="skip_back_duration">Skip back</string>
+    <string name="skip_forward_duration">Skip forward</string>
+    <string name="skip_shorter">Shorter skip</string>
+    <string name="skip_longer">Longer skip</string>
+    <string name="skip_seconds_value">%1$d s</string>
+    <plurals name="skip_duration_seconds">
+        <item quantity="one">%1$d second</item>
+        <item quantity="other">%1$d seconds</item>
+    </plurals>
     <string name="signed_in_as">Signed in as %1$s</string>
     <string name="river_song_greeting">Hello, Sweetie — connected to River Song\'s Storyteller.</string>
     <string name="switch_server">Switch</string>
@@ -579,8 +592,8 @@
     <string name="auto_continue_listening">Continue listening</string>
     <string name="auto_downloaded">Downloaded</string>
     <string name="auto_recent">Recent</string>
-    <string name="rewind_30s">Rewind 30 seconds</string>
-    <string name="forward_30s">Fast forward 30 seconds</string>
+    <!-- Voice search ("Okay Google, play <book> on Hello") found nothing that can play. -->
+    <string name="voice_search_no_match">No downloaded audiobook or readaloud matches that</string>
 
     <!-- Home-Screen Continue Reading Widget -->
     <string name="widget_continue_reading_name">Continue Reading</string>
@@ -693,22 +706,24 @@
     <string name="privacy_sec1_title">1. No Developer Analytics or Tracking</string>
     <string name="privacy_sec1_body">The developers of Hello Reader do not operate analytics servers, user tracking databases, or telemetry collectors for this application. The app does not collect your name, email address, physical location, or reading activity.</string>
     <string name="privacy_sec2_title">2. Network Connections &amp; Third Parties</string>
-    <string name="privacy_sec2_body">• Storyteller Server: When connected, network traffic (catalog syncing, book downloads, checkpoints) is routed directly between your device and your configured server endpoint. No developer-operated proxy or relay is used.\n\n• Dictionary Lookups: When you highlight a word and select \'Define\', the word is sent via HTTPS to api.dictionaryapi.dev (Free Dictionary API) to retrieve definitions. The service receives the queried word and your IP address. No account tokens or device identifiers are sent.</string>
+    <string name="privacy_sec2_body">• Storyteller Server: When connected, network traffic (catalog syncing, book downloads, checkpoints) is routed directly between your device and your configured server endpoint. No developer-operated proxy or relay is used.\n\n• Dictionary Lookups: When you highlight a word and select \'Define\', the word is sent via HTTPS to api.dictionaryapi.dev (Free Dictionary API) to retrieve definitions. The service receives the queried word and your IP address. No account tokens or device identifiers are sent.\n\n• Voice &amp; Auto Search: Voice playback queries routed from Android Assistant or Android Auto are matched solely against your on-device synced library; Hello Reader does not send voice audio or search queries to external search servers.</string>
     <string name="privacy_sec3_title">3. On-Device Storage, Tokens &amp; Backups</string>
-    <string name="privacy_sec3_body">• Content &amp; Metadata: Downloaded e-books, audio files, covers, bookmarks, and reading positions are stored in private application storage on your device.\n\n• Authentication Tokens: Server authentication tokens (not passwords) are encrypted on-device via Android Keystore (EncryptedSharedPreferences) and are excluded from backups.\n\n• Android Cloud Backup: With allowBackup enabled, non-sensitive app data (such as book titles, reading checkpoints, bookmarks, and preferences) may be backed up to your personal Google account if Android Backup is enabled on your device. The encrypted credential vault is excluded from backups.</string>
+    <string name="privacy_sec3_body">• Content &amp; Metadata: Downloaded e-books, audio files, covers, bookmarks, and reading positions are stored in private application storage on your device.\n\n• Authentication Tokens: Server authentication tokens (not passwords) are encrypted on-device using Google Tink (AES-256-GCM AEAD) backed by the Android Keystore.\n\n• Android Cloud Backup: Local databases are excluded from Android system backups by default. If you opt in to library backups in Settings, library metadata, reading positions, and bookmarks may be backed up to your personal Google account. The encrypted credential vault and its keyset are always excluded.</string>
     <string name="privacy_sec4_title">4. Device Permissions</string>
     <string name="privacy_sec4_body">• Camera: Used solely for scanning QR codes during server connection setup. Optical barcode scanning runs on-device via Google ML Kit, which may transmit diagnostic and usage metrics to Google as documented by Google. Camera frames are never stored or transmitted.\n\n• File Imports: The app does not request Android storage permissions. Importing books uses Android\'s system file picker, granting temporary read access only to the selected file.\n\n• Media Playback: Used solely to provide uninterrupted audiobook and narration playback in the background.\n\n• Notifications: Used solely for system lock-screen / notification shade playback controls and active download indicators.</string>
     <string name="privacy_sec5_title">5. Data Retention &amp; Deletion</string>
     <string name="privacy_sec5_body">All local data remains under your physical control on your device. You can delete downloaded books, remove bookmarks, or disconnect server profiles at any time. Selecting \'Clear Storage\' in Android Settings or uninstalling the app permanently purges all local databases, caches, and credentials.</string>
     <string name="privacy_sec6_title">6. Publisher &amp; Contact</string>
     <string name="privacy_sec6_body">For privacy questions or requests:\nchristianhokeprogramming@gmail.com\n\nCommunity (Discord):\n%1$s\n\nSource code and issues (GitHub):\n%2$s</string>
-    <string name="licenses_subtitle">Third-Party Notices &amp; Font Licenses</string>
+    <string name="licenses_subtitle">GNU GPLv3, Third-Party Notices &amp; Font Licenses</string>
+    <string name="licenses_app_title">Hello Reader (GNU GPLv3)</string>
+    <string name="licenses_app_body">Copyright © 2026 River Song\n\nHello Reader is free software released under the GNU General Public License, Version 3 or any later version (GPL-3.0-or-later).\n\nSource code:\n%1$s</string>
     <string name="licenses_warranty_title">Disclaimer of Warranty &amp; Limitation of Liability</string>
-    <string name="licenses_warranty_body">THE SOFTWARE IS PROVIDED \'AS IS\', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.</string>
+    <string name="licenses_warranty_body">THERE IS NO WARRANTY FOR THE PROGRAM, TO THE EXTENT PERMITTED BY APPLICABLE LAW. EXCEPT WHEN OTHERWISE STATED IN WRITING THE COPYRIGHT HOLDERS AND/OR OTHER PARTIES PROVIDE THE PROGRAM \"AS IS\" WITHOUT WARRANTY OF ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE. THE ENTIRE RISK AS TO THE QUALITY AND PERFORMANCE OF THE PROGRAM IS WITH YOU.</string>
     <string name="licenses_fonts_title">Bundled Font Licenses</string>
     <string name="licenses_fonts_body">• Literata: SIL Open Font License, Version 1.1 (Copyright © 2014–2019 TypeTogether)\n• Atkinson Hyperlegible: Braille Institute Font License (Copyright © 2019–2020 Braille Institute of America)\n• Inter: SIL Open Font License, Version 1.1 (Copyright © 2016–2020 The Inter Project Authors)\n• OpenDyslexic: SIL Open Font License, Version 1.1 (Copyright © 2021 Abbie Gonzalez)\n• Google Sans Flex: SIL Open Font License, Version 1.1 (Copyright © 2015 The Google Sans Flex Project Authors)\n• Lora: SIL Open Font License, Version 1.1 (Copyright © 2011 The Lora Project Authors)\n• Source Serif 4: SIL Open Font License, Version 1.1 (Copyright © 2014 The Source Serif 4 Project Authors)\n• EB Garamond: SIL Open Font License, Version 1.1 (Copyright © 2017 The EB Garamond Project Authors)\n• Crimson Pro: SIL Open Font License, Version 1.1 (Copyright © 2018 The Crimson Pro Project Authors)\n• Newsreader: SIL Open Font License, Version 1.1 (Copyright © 2020 The Newsreader Project Authors)\n• Bitter: SIL Open Font License, Version 1.1 (Copyright © 2011 The Bitter Project Authors)\n• Figtree: SIL Open Font License, Version 1.1 (Copyright © 2022 The Figtree Project Authors)\n• Nunito: SIL Open Font License, Version 1.1 (Copyright © 2014 The Nunito Project Authors)\n• Lexend: SIL Open Font License, Version 1.1 (Copyright © 2018 The Lexend Project Authors)\n• Quicksand: SIL Open Font License, Version 1.1 (Copyright © 2011 The Quicksand Project Authors)\n• Baloo 2 (wordmark): SIL Open Font License, Version 1.1 (Copyright © 2019 Ek Type)</string>
     <string name="licenses_software_title">Third-Party Software Components</string>
-    <string name="licenses_software_body">Hello Reader includes and builds upon the following software libraries:\n\n• AndroidX &amp; Jetpack Compose (Apache License 2.0)\n• AndroidX Media3 / ExoPlayer (Apache License 2.0)\n• AndroidX Room SQLite Persistence (Apache License 2.0)\n• Kotlin &amp; Kotlinx Coroutines / Serialization (Apache License 2.0)\n• Readium 2 / Reader Toolkit (BSD 3-Clause License)\n• Square OkHttp &amp; Retrofit (Apache License 2.0)\n• Coil Image Loading Library (Apache License 2.0)\n• Google ML Kit Barcode Scanning (Google APIs Terms of Service)</string>
+    <string name="licenses_software_body">Hello Reader includes and builds upon the following software libraries:\n\n• AndroidX, Jetpack Compose &amp; Glance Widgets (Apache License 2.0)\n• AndroidX Media3 / ExoPlayer (Apache License 2.0)\n• AndroidX Room SQLite Persistence (Apache License 2.0)\n• Kotlin &amp; Kotlinx Coroutines / Serialization (Apache License 2.0)\n• Readium Kotlin Toolkit (BSD 3-Clause License)\n• Square OkHttp &amp; Retrofit (Apache License 2.0)\n• Google Tink Cryptography (Apache License 2.0)\n• Coil Image Loading Library (Apache License 2.0)\n• Google ML Kit Barcode Scanning (Google APIs Terms of Service)\n• Android Desugar JDK Libraries (GNU GPLv2 with Classpath Exception)</string>
     <string name="licenses_apache_title">Apache License, Version 2.0 Notice</string>
     <string name="licenses_apache_body">Licensed under the Apache License, Version 2.0 (the \'License\'); you may not use these libraries except in compliance with the License. You may obtain a copy of the License at http://www.apache.org/licenses/LICENSE-2.0.</string>
 </resources>

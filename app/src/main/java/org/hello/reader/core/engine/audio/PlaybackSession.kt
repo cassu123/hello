@@ -8,6 +8,7 @@ import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.SyncCheckpoint
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,7 +34,7 @@ data class NowPlaying(
 }
 
 /** Position of a book whose audio was still loaded when the reader reopened it. */
-data class LivePlayback(val positionMs: Long, val isPlaying: Boolean)
+data class LivePlayback(val positionMs: Long?, val isPlaying: Boolean)
 
 /** Everything needed to keep a book playing, and its position saved, once the reader has closed. */
 data class BackgroundHandoff(
@@ -79,7 +80,8 @@ class PlaybackSession(
     val nowPlaying: StateFlow<NowPlaying?> = _nowPlaying.asStateFlow()
 
     private var owner: PlaybackOwner? = null
-    private var loadedBookId: String? = null
+    private var loadedBook: Book? = null
+    private var awaitingMediaSwitchSince: Long? = null
     private var background: Background? = null
     private var tickerJob: Job? = null
     private var lastHandoffTemplate: BackgroundHandoff? = null
@@ -96,9 +98,10 @@ class PlaybackSession(
     ) {
         owner?.pauseFromSession()
         // The player still holds the previous book here, so its live position is accurate.
-        saveReplacedBackground(handoff.book.id, refreshFromPlayer = true)
+        saveReplacedBackground(handoff.book, refreshFromPlayer = true)
         owner = null
-        loadedBookId = handoff.book.id
+        loadedBook = handoff.book
+        awaitingMediaSwitchSince = null
         lastHandoffTemplate = handoff
         controller.prepareTracks(
             tracks = tracks,
@@ -111,7 +114,7 @@ class PlaybackSession(
         )
         controller.seekTo(startMs)
         controller.play()
-        startBackground(handoff.copy(checkpoint = handoff.checkpoint.copy(audioPositionMs = startMs)))
+        startBackground(handoff, startPositionMs = startMs)
     }
 
     /**
@@ -127,24 +130,24 @@ class PlaybackSession(
     ) {
         owner?.pauseFromSession()
         // Media3 may already hold the new items, so keep the last ticked position for the old book.
-        saveReplacedBackground(handoff.book.id, refreshFromPlayer = false)
+        saveReplacedBackground(handoff.book, refreshFromPlayer = false)
         owner = null
-        loadedBookId = handoff.book.id
+        loadedBook = handoff.book
+        awaitingMediaSwitchSince = clock()
         lastHandoffTemplate = handoff
         controller.adoptTracks(tracks)
         controller.setSpeed(handoff.speed)
         startBackground(
-            handoff.copy(checkpoint = handoff.checkpoint.copy(audioPositionMs = startMs)),
+            handoff,
             startPositionMs = startMs,
-            awaitMediaSwitch = true,
         )
     }
 
-    /** Saves the background book being replaced by [newBookId], so its last seconds aren't lost. */
-    private fun saveReplacedBackground(newBookId: String, refreshFromPlayer: Boolean) {
+    /** Saves the background book being replaced, so its last seconds aren't lost. */
+    private fun saveReplacedBackground(newBook: Book, refreshFromPlayer: Boolean) {
         val previous = background ?: return
-        if (previous.handoff.book.id == newBookId) return
-        if (refreshFromPlayer) previous.positionMs = livePositionMs(previous) ?: previous.positionMs
+        if (previous.handoff.book.sameCopyAs(newBook)) return
+        if (refreshFromPlayer) previous.positionMs = livePositionMs() ?: previous.positionMs
         save(previous)
     }
 
@@ -168,43 +171,55 @@ class PlaybackSession(
         var positionMs: Long,
         var wasPlaying: Boolean,
         var lastSavedAt: Long,
-    ) {
-        /** When the switch to this book's media began, or null once the player is on it. */
-        var awaitingMediaSwitchSince: Long? = null
-    }
+    )
 
     // --- Reader side ----------------------------------------------------------------------------
 
     /**
-     * A reader opened [bookId] and takes over playback. Returns the live position when that book's
+     * A reader opened [book] and takes over playback. Returns the live position when that book's
      * audio is still loaded (the reader must not reload it); otherwise stops whatever else was playing.
      */
-    fun attach(bookId: String, newOwner: PlaybackOwner): LivePlayback? {
+    fun attach(book: Book, newOwner: PlaybackOwner): LivePlayback? {
         owner = newOwner
         val previous = background
         stopTicker()
         background = null
-        if (loadedBookId == bookId && controller.hasLoadedMedia) {
+        if (loadedBook?.sameCopyAs(book) == true && controller.hasLoadedMedia) {
+            val playerReady = canReadPlayer(book)
             return LivePlayback(
-                positionMs = livePositionMs(previous) ?: previous?.positionMs ?: 0L,
-                isPlaying = controller.isPlaybackRequested() ?: previous?.wasPlaying ?: false,
+                positionMs = (if (playerReady) controller.currentPositionMs() else null) ?: previous?.positionMs,
+                isPlaying = (if (playerReady) controller.isPlaybackRequested() else null) ?: previous?.wasPlaying ?: false,
             )
         }
-        if (previous != null) save(previous)
-        if (loadedBookId != null) {
+        if (previous != null) {
+            previous.positionMs = livePositionMs() ?: previous.positionMs
+            save(previous)
+        }
+        if (loadedBook != null) {
             controller.stop()
             cancelSleepTimer()
         }
-        loadedBookId = null
+        loadedBook = null
+        awaitingMediaSwitchSince = null
         _nowPlaying.value = null
         lastHandoffTemplate = null
         return null
     }
 
-    /** The reader loaded [bookId]'s audio into [controller]. */
-    fun markLoaded(owner: PlaybackOwner, bookId: String) {
-        if (owner === this.owner) loadedBookId = bookId
+    /** The reader loaded [book]'s audio into [controller]. */
+    fun markLoaded(owner: PlaybackOwner, book: Book) {
+        if (owner === this.owner) {
+            loadedBook = book
+            awaitingMediaSwitchSince = null
+        }
     }
+
+    /** Samples the player only while it holds media for this reader. */
+    fun currentPositionMs(owner: PlaybackOwner): Long? =
+        if (owner === this.owner) livePositionMs() else null
+
+    private fun Book.sameCopyAs(other: Book): Boolean =
+        id == other.id && serverId == other.serverId && userId == other.userId
 
     /** The open reader's current playback, or null when it has none. */
     fun publish(owner: PlaybackOwner, nowPlaying: NowPlaying?) {
@@ -221,8 +236,7 @@ class PlaybackSession(
         if (owner !== this.owner) return
         this.owner = null
         if (handoff != null) lastHandoffTemplate = handoff
-        val isLoaded = loadedBookId != null && controller.hasLoadedMedia
-        if (handoff != null && isLoaded && loadedBookId == handoff.book.id) {
+        if (handoff != null && loadedBook?.sameCopyAs(handoff.book) == true && controller.hasLoadedMedia) {
             startBackground(handoff)
         } else {
             stopPlayback()
@@ -238,7 +252,7 @@ class PlaybackSession(
         val bg = background
         val handoff = bg?.handoff ?: lastHandoffTemplate
         val cp = if (handoff != null) {
-            val position = livePositionMs(bg) ?: bg?.positionMs ?: handoff.checkpoint.audioPositionMs
+            val position = livePositionMs() ?: bg?.positionMs ?: handoff.checkpoint.audioPositionMs
             val engine = bg?.engine ?: SmilSyncEngine(handoff.smilNodes)
             val template = handoff.checkpoint
             val total = template.totalDurationMs
@@ -258,7 +272,8 @@ class PlaybackSession(
         stopTicker()
         background = null
         controller.stop()
-        loadedBookId = null
+        loadedBook = null
+        awaitingMediaSwitchSince = null
         _nowPlaying.value = null
         cancelSleepTimer()
         return cp
@@ -394,24 +409,18 @@ class PlaybackSession(
 
     // --- Internals ------------------------------------------------------------------------------
 
-    /**
-     * With [awaitMediaSwitch], Media3 hasn't swapped in the new book's items yet, so the player
-     * still reports the previous book until [tick] sees one of this book's media IDs.
-     */
     private fun startBackground(
         handoff: BackgroundHandoff,
         startPositionMs: Long? = null,
-        awaitMediaSwitch: Boolean = false,
     ) {
         stopTicker()
         val bg = Background(
             handoff = handoff,
             engine = SmilSyncEngine(handoff.smilNodes),
-            positionMs = startPositionMs ?: controller.currentPositionMs() ?: handoff.checkpoint.audioPositionMs,
-            wasPlaying = controller.isPlaybackRequested() ?: false,
+            positionMs = startPositionMs ?: handoff.checkpoint.audioPositionMs,
+            wasPlaying = canReadPlayer(handoff.book) && controller.isPlaybackRequested() == true,
             lastSavedAt = clock(),
         )
-        if (awaitMediaSwitch) bg.awaitingMediaSwitchSince = clock()
         background = bg
         tick(bg)
         tickerJob = scope.launch {
@@ -425,15 +434,10 @@ class PlaybackSession(
     /** Follows the player (which the notification and headset can also control). */
     private fun tick(bg: Background) {
         if (background !== bg) return
-        val switchSince = bg.awaitingMediaSwitchSince
-        if (switchSince != null) {
-            val switched = controller.currentMediaId()?.startsWith(mediaIdPrefix(bg.handoff.book.id)) == true
-            if (!switched && clock() - switchSince < MEDIA_SWITCH_TIMEOUT_MS) {
-                // The player still reports the previous book: show the new one, but don't read or save.
-                publishNowPlaying(bg, bg.wasPlaying)
-                return
-            }
-            bg.awaitingMediaSwitchSince = null
+        if (!canReadPlayer(bg.handoff.book)) {
+            // Media3 can continue reporting the previous book while replacing the media items.
+            publishNowPlaying(bg, bg.wasPlaying)
+            return
         }
         bg.positionMs = controller.currentPositionMs() ?: bg.positionMs
         var playing = controller.isPlaybackRequested() ?: false
@@ -452,9 +456,22 @@ class PlaybackSession(
         checkSleepAt(bg.positionMs, playing)
     }
 
-    /** The player's position, unless it still holds the book [bg] is replacing. */
-    private fun livePositionMs(bg: Background?): Long? =
-        if (bg?.awaitingMediaSwitchSince != null) null else controller.currentPositionMs()
+    private fun canReadPlayer(book: Book): Boolean {
+        val mediaId = controller.currentMediaId()
+        if (mediaId != null) {
+            val prefix = mediaIdPrefix(book.id)
+            if (!mediaId.startsWith(prefix) || mediaId.removePrefix(prefix).toIntOrNull() == null) return false
+        }
+        // Older controllers can omit the media ID. Give a pending switch time to complete.
+        val switchSince = awaitingMediaSwitchSince
+        if (mediaId == null && switchSince != null && clock() - switchSince < MEDIA_SWITCH_TIMEOUT_MS) return false
+        awaitingMediaSwitchSince = null
+        return true
+    }
+
+    private fun livePositionMs(): Long? = loadedBook
+        ?.takeIf(::canReadPlayer)
+        ?.let { controller.currentPositionMs() }
 
     private fun publishNowPlaying(bg: Background, playing: Boolean) {
         val total = bg.handoff.checkpoint.totalDurationMs
@@ -505,7 +522,7 @@ class PlaybackSession(
 
     private fun save(bg: Background) {
         val checkpoint = checkpointOf(bg)
-        scope.launch {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 saveCheckpoint(checkpoint)
             } catch (e: CancellationException) {
@@ -524,13 +541,14 @@ class PlaybackSession(
 
     private fun stopPlayback() {
         background?.let { bg ->
-            bg.positionMs = livePositionMs(bg) ?: bg.positionMs
+            bg.positionMs = livePositionMs() ?: bg.positionMs
             save(bg)
         }
         stopTicker()
         background = null
         controller.stop()
-        loadedBookId = null
+        loadedBook = null
+        awaitingMediaSwitchSince = null
         _nowPlaying.value = null
         cancelSleepTimer()
     }

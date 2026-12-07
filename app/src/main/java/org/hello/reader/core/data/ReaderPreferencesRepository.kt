@@ -7,10 +7,12 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import org.hello.reader.core.model.PlaybackSkipLengths
 import org.hello.reader.core.model.PreferredReaderMode
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.SerializationException
@@ -80,6 +82,9 @@ class ReaderPreferencesRepository(
             ReaderSettings()
         }
     }
+
+    internal val playbackSkipLengths: Flow<PlaybackSkipLengths> =
+        settings.map(PlaybackSkipLengths::from).distinctUntilChanged()
 
     suspend fun updateSettings(transform: (ReaderSettings) -> ReaderSettings) {
         dataStore.edit { prefs ->

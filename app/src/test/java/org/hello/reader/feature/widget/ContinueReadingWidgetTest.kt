@@ -311,9 +311,11 @@ class ContinueReadingWidgetTest {
             val fakeVault = SecurityVaultImpl(InMemorySharedPreferences(), Dispatchers.Unconfined)
             val audio = TestAudioController()
             val session = PlaybackSession({ audio }, { }, widgetScope)
+            val skipLengths = kotlinx.coroutines.flow.MutableStateFlow(org.hello.reader.core.model.PlaybackSkipLengths.DEFAULT)
 
             var vaultInitialized = false
             var updatesCount = 0
+            var nowPlayingUpdates = 0
 
             val dummyContext = object : android.content.ContextWrapper(null) {
                 override fun getApplicationContext(): android.content.Context = this
@@ -328,9 +330,11 @@ class ContinueReadingWidgetTest {
                         fakeVault
                     },
                     playbackSessionProvider = { session },
+                    skipLengthsProvider = { skipLengths },
                     ioDispatcher = ioDispatcher,
                     mainDispatcher = mainDispatcher,
                     onUpdateImmediate = { updatesCount++ },
+                    onUpdateNowPlaying = { nowPlayingUpdates++ },
                 )
 
                 // Before ioDispatcher runs, vault has not been touched on caller thread
@@ -351,6 +355,13 @@ class ContinueReadingWidgetTest {
                 fakeVault.setActiveProfile("s1")
                 testScheduler.advanceUntilIdle()
                 assertTrue("Expected activeProfile change on Main to trigger widget update", updatesCount > beforeSwitch)
+
+                val beforeSetting = updatesCount
+                assertEquals(0, nowPlayingUpdates)
+                skipLengths.value = org.hello.reader.core.model.PlaybackSkipLengths.fromSeconds(45, 30)
+                testScheduler.advanceUntilIdle()
+                assertEquals(1, nowPlayingUpdates)
+                assertEquals(beforeSetting, updatesCount)
             } finally {
                 widgetScope.cancel()
             }

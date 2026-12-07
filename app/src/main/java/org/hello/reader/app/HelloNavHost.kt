@@ -144,6 +144,26 @@ private enum class Tab(
 
 private fun NavDestination?.isTab(tab: Tab): Boolean = this?.hierarchy?.any { it.hasRoute(tab.routeClass) } == true
 
+internal fun NavHostController.resumeWidgetBook(bookId: String) {
+    fun currentBookId(): String? = currentBackStackEntry
+        ?.takeIf { it.destination.hasRoute<ReaderRoute>() }
+        ?.toRoute<ReaderRoute>()
+        ?.bookId
+
+    if (currentBookId() == bookId) return
+    val hasExisting = listOf(
+        ReaderRoute(bookId),
+        ReaderRoute(bookId, openForReading = true),
+        ReaderRoute(bookId, openAudioPlayer = true),
+        ReaderRoute(bookId, openAudioPlayer = true, openForReading = true),
+    ).any { runCatching { getBackStackEntry(it) }.isSuccess }
+    if (hasExisting) {
+        while (currentBookId() != bookId && popBackStack()) Unit
+    } else {
+        navigate(ReaderRoute(bookId))
+    }
+}
+
 @Composable
 fun HelloNavHost(
     vault: SecurityVault,
@@ -154,7 +174,7 @@ fun HelloNavHost(
 ) {
     LaunchedEffect(initialBookId) {
         if (!initialBookId.isNullOrBlank()) {
-            navController.navigate(ReaderRoute(initialBookId))
+            navController.resumeWidgetBook(initialBookId)
             onBookOpened()
         }
     }

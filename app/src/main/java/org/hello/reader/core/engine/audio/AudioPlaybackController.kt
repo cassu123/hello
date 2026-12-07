@@ -277,7 +277,7 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
 
     override fun currentPositionMs(): Long? {
         val player = controller ?: return null
-        if (!hasLoadedMedia) return null
+        if (!hasLoadedMedia || player.currentMediaItem == null) return null
         val localPos = player.currentPosition.coerceAtLeast(0L)
         val tracks = activeTracks
         if (tracks.isEmpty()) return localPos

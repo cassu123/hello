@@ -184,4 +184,48 @@ class PageOverflowTest {
 
     @Test
     fun paragraphsWithPicturesShowTheirWordsAndFitThePage() = checkEveryPage(picturesWithWords())
+
+    @Test
+    fun pagedRestoreReportsOnlyTheRestoredSpreadAndSavesTheNextTurn() = checkRestore(ReadingLayoutMode.PAGED)
+
+    @Test
+    fun scrollRestoreReportsOnlyTheRestoredParagraphAndSavesTheNextTurn() = checkRestore(ReadingLayoutMode.CONTINUOUS_SCROLL)
+
+    private fun checkRestore(layoutMode: ReadingLayoutMode) {
+        val sentences = (1..4).map { i ->
+            ReaderSentenceItem("chapter$i", "$i.xhtml", "Chapter $i", 0, 0, isChapterStart = true)
+        } + footnotes()
+        val requests = MutableSharedFlow<ReaderScrollTarget>(extraBufferCapacity = 1)
+        val visible = mutableListOf<String?>()
+        val changed = mutableListOf<String?>()
+        rule.setContent {
+            Box(Modifier.size(360.dp, 420.dp)) {
+                ReaderCanvas(
+                    sentences = sentences,
+                    layoutMode = layoutMode,
+                    style = TextStyle(fontSize = 20.sp, color = Color.Black),
+                    paragraphSpacingPx = 12f,
+                    horizontalMarginPx = 48f,
+                    activeElementId = null,
+                    activeColor = Color.Yellow,
+                    decorations = ParagraphDecorations(emptyMap(), emptySet(), null, Color.Blue),
+                    gestures = gestures,
+                    scrollRequests = requests,
+                    onVisibleElementChanged = { visible += it },
+                    onReadingPositionChanged = { changed += it },
+                    initialAnchorElementId = "chapter3",
+                    pageTurnAnimation = PageTurnAnimation.NONE,
+                    twoPageViewMode = TwoPageViewMode.OFF,
+                    backgroundColor = Color.White,
+                )
+            }
+        }
+        rule.waitUntil(20_000) { visible.isNotEmpty() }
+        rule.runOnIdle {
+            assertEquals(listOf("chapter3"), visible)
+            assertTrue(changed.isEmpty())
+            assertTrue(requests.tryEmit(ReaderScrollTarget("chapter2", pauseAutoFollow = true)))
+        }
+        rule.waitUntil(20_000) { changed.lastOrNull() == "chapter2" }
+    }
 }

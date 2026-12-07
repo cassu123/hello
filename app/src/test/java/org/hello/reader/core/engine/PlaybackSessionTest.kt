@@ -34,6 +34,7 @@ class PlaybackSessionTest {
         var lastVolume = 1f
         var lastSpeed: Float? = null
         var mediaId: String? = null
+        var reportsPosition = true
         override var hasLoadedMedia = true
         override fun prepareFile(audioFile: File, title: String, artist: String?, artworkUri: String?, initialPositionMs: Long, playbackSpeed: Float) = Unit
         override fun prepareFile(audioFile: File, title: String, artist: String?, artworkUri: String?, initialPositionMs: Long, playbackSpeed: Float, bookId: String?) {
@@ -46,7 +47,7 @@ class PlaybackSessionTest {
         override fun seekTo(positionMs: Long) { position = positionMs }
         override fun setSpeed(speed: Float) { lastSpeed = speed }
         override fun setVolume(volume: Float) { lastVolume = volume }
-        override fun currentPositionMs(): Long = position
+        override fun currentPositionMs(): Long? = position.takeIf { reportsPosition }
         override fun currentMediaId(): String? = mediaId
         override fun isPlaybackRequested(): Boolean = playing
         override fun stop() {
@@ -97,8 +98,8 @@ class PlaybackSessionTest {
 
     /** A reader opens the book, loads its audio, starts playing and closes. */
     private fun PlaybackSession.playThenClose(audio: FakeAudio, reader: Reader = Reader()) {
-        attach("b1", reader)
-        markLoaded(reader, "b1")
+        attach(book, reader)
+        markLoaded(reader, book)
         audio.play()
         audio.position = 10_000
         detach(reader, handoff)
@@ -154,8 +155,8 @@ class PlaybackSessionTest {
             timed = true,
         )
         val reader = Reader()
-        session.attach("b1", reader)
-        session.markLoaded(reader, "b1")
+        session.attach(book, reader)
+        session.markLoaded(reader, book)
         audio.play()
         audio.position = 10_000
         session.detach(reader, handoff.copy(chapters = withPicture))
@@ -179,7 +180,7 @@ class PlaybackSessionTest {
         session.playThenClose(audio)
         audio.position = 15_000
 
-        val live = session.attach("b1", Reader())
+        val live = session.attach(book, Reader())
         assertNotNull(live)
         assertEquals(15_000L, live?.positionMs)
         assertEquals(true, live?.isPlaying)
@@ -188,11 +189,36 @@ class PlaybackSessionTest {
         session.detach(Reader(), handoff) // a stale reader closing late is ignored
         assertFalse(audio.stopped)
 
-        val other = session.attach("b2", Reader())
+        val other = session.attach(bookB, Reader())
         assertNull(other)
         assertTrue(audio.stopped)
         assertNull(session.nowPlaying.value)
         assertTrue(saved.isEmpty() || saved.last().bookId == "b1")
+    }
+
+    @Test
+    fun `the same book id on a different account cannot inherit the live position`() = sessionTest { session, audio, saved ->
+        session.playThenClose(audio)
+        audio.position = 75_000L
+
+        assertNull(session.attach(book.copy(userId = "another-account"), Reader()))
+
+        assertTrue(audio.stopped)
+        assertEquals(75_000L, saved.single().audioPositionMs)
+        assertEquals("u1", saved.single().userId)
+    }
+
+    @Test
+    fun `attaching with an unavailable controller clock leaves the position unknown`() = sessionTest { session, audio, _ ->
+        val first = Reader()
+        session.attach(book, first)
+        session.markLoaded(first, book)
+        audio.reportsPosition = false
+
+        val live = session.attach(book, Reader())
+
+        assertNotNull(live)
+        assertNull(live?.positionMs)
     }
 
     @Test
@@ -266,12 +292,26 @@ class PlaybackSessionTest {
 
         // Media3 hasn't swapped the items in yet: the player is still on book A, paused at 90s.
         session.adoptBackgroundPlayback(handoffB, tracksB, startMs = 30_000L)
-        advanceTimeBy(PlaybackSession.TICK_MS * 4)
+        advanceTimeBy(PlaybackSession.MEDIA_SWITCH_TIMEOUT_MS + PlaybackSession.TICK_MS)
         runCurrent()
 
         assertTrue(saved.none { it.bookId == "b2" })
         assertEquals("b2", session.nowPlaying.value?.book?.id)
         assertEquals(30_000L, session.nowPlaying.value?.positionMs)
+    }
+
+    @Test
+    fun `attaching during the media switch preserves the requested position until the correct track arrives`() = sessionTest { session, audio, _ ->
+        pauseBookAInBackground(session, audio)
+        session.adoptBackgroundPlayback(handoffB, tracksB, startMs = 30_000L)
+        val reader = Reader()
+
+        assertEquals(30_000L, session.attach(bookB, reader)?.positionMs)
+        assertNull(session.currentPositionMs(reader))
+
+        audio.mediaId = PlaybackSession.mediaIdPrefix("b2") + "0"
+        audio.position = 31_000L
+        assertEquals(31_000L, session.currentPositionMs(reader))
     }
 
     @Test
@@ -315,7 +355,7 @@ class PlaybackSessionTest {
     @Test
     fun `end-of-chapter sleep asks the open reader to pause`() = sessionTest { session, _, _ ->
         val reader = Reader()
-        session.attach("b1", reader)
+        session.attach(book, reader)
         session.sleepAt(60_000)
         session.publish(reader, org.hello.reader.core.engine.audio.NowPlaying(book, "One", 59_000, 120_000, true, 1f))
         assertFalse(reader.pausedBySession)
@@ -340,8 +380,8 @@ class PlaybackSessionTest {
     @Test
     fun `persistAndStop saves position using lastHandoffTemplate when playback was paused before app close`() = sessionTest { session, audio, saved ->
         val reader = Reader()
-        session.attach("b1", reader)
-        session.markLoaded(reader, "b1")
+        session.attach(book, reader)
+        session.markLoaded(reader, book)
         audio.playing = false
         audio.position = 85_000
         session.detach(reader, handoff)
@@ -356,11 +396,11 @@ class PlaybackSessionTest {
     @Test
     fun `reader-started session with track media IDs is not treated as a switched background book`() = sessionTest { session, audio, saved ->
         val reader = Reader()
-        session.attach("b1", reader)
+        session.attach(book, reader)
         val tracks = listOf(org.hello.reader.core.engine.smil.AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
         audio.prepareTracks(tracks, book.title, "A", null, 10_000L, 1.25f, bookId = "b1")
         assertEquals("${PlaybackSession.mediaIdPrefix("b1")}0", audio.mediaId)
-        session.markLoaded(reader, "b1")
+        session.markLoaded(reader, book)
         audio.play()
         audio.position = 25_000L
 
@@ -404,8 +444,8 @@ class PlaybackSessionTest {
     @Test
     fun `detach while paused keeps nowPlaying loaded and active for mini player`() = sessionTest { session, audio, saved ->
         val reader = Reader()
-        session.attach("b1", reader)
-        session.markLoaded(reader, "b1")
+        session.attach(book, reader)
+        session.markLoaded(reader, book)
         audio.playing = false
         audio.position = 45_000L
         session.detach(reader, handoff)

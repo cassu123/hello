@@ -4,6 +4,8 @@ import org.hello.reader.core.engine.audio.NowPlaying
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.DownloadStatus
+import org.hello.reader.core.model.PlaybackSkipLengths
+import org.hello.reader.core.model.ReaderSettings
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -38,6 +40,8 @@ class NowPlayingWidgetDataTest {
         assertEquals(1.5f, d.speed)
         assertTrue(d.isPlaying)
         assertFalse(d.isEmpty)
+        assertEquals(15, d.skipLengths.backSeconds)
+        assertEquals(30, d.skipLengths.forwardSeconds)
     }
 
     @Test
@@ -53,6 +57,18 @@ class NowPlayingWidgetDataTest {
         assertEquals(0.42f, d.progress, 0.0001f)
         assertFalse(d.isPlaying)
         assertFalse(d.isEmpty)
+    }
+
+    @Test
+    fun `live and fallback widget data include configured skip lengths`() {
+        val lengths = PlaybackSkipLengths.from(ReaderSettings(skipBackSeconds = 45, skipForwardSeconds = 120))
+        val live = NowPlaying(book("b1", "Frankenstein"), "Chapter 3", 2_500L, 10_000L, true, 1.5f)
+
+        for (playback in listOf(live, null)) {
+            val data = NowPlayingWidgetData.from(playback, fallback(hasAudio = true), null, lengths)
+            assertEquals(45, data.skipLengths.backSeconds)
+            assertEquals(120, data.skipLengths.forwardSeconds)
+        }
     }
 
     @Test

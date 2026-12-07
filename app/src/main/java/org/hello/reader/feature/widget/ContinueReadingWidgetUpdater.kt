@@ -19,6 +19,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.distinctUntilChangedBy
 import kotlinx.coroutines.flow.first
@@ -34,6 +35,7 @@ import org.hello.reader.core.database.dao.SyncCheckpointDao
 import org.hello.reader.core.engine.audio.MediaLibraryTreeBuilder
 import org.hello.reader.core.engine.audio.PlaybackSession
 import org.hello.reader.core.model.Book
+import org.hello.reader.core.model.PlaybackSkipLengths
 import org.hello.reader.core.security.SecurityVault
 import org.hello.reader.core.util.CoverUriPolicy
 import org.hello.reader.core.util.DeviceProfile
@@ -95,16 +97,16 @@ object ContinueReadingWidgetUpdater {
     }
 
     /**
-     * Observes server profile switches and playback play/pause transitions,
-     * ensuring the widget updates immediately whenever profile or playback status changes.
-     * Evaluates [vaultProvider] and [playbackSessionProvider] on [ioDispatcher] off the main thread,
+     * Observes server profile switches, playback status and configured skip lengths.
+     * Evaluates the providers on [ioDispatcher] off the main thread,
      * collects flows on [mainDispatcher], and replays any update requested before init finished.
      */
-    fun initialize(
+    internal fun initialize(
         context: Context,
         scope: CoroutineScope = updaterScope,
         vaultProvider: () -> SecurityVault,
         playbackSessionProvider: () -> PlaybackSession,
+        skipLengthsProvider: () -> Flow<PlaybackSkipLengths>,
         ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
         mainDispatcher: CoroutineDispatcher = Dispatchers.Main,
         onUpdateImmediate: suspend (Context) -> Unit = { updateImmediately(it) },
@@ -116,6 +118,7 @@ object ContinueReadingWidgetUpdater {
         scope.launch(ioDispatcher) {
             val vault = vaultProvider()
             val playbackSession = playbackSessionProvider()
+            val skipLengths = skipLengthsProvider()
             initCompleted.set(true)
             if (updateRequestedBeforeInit.getAndSet(false)) {
                 onUpdateImmediate(appContext)
@@ -144,6 +147,12 @@ object ContinueReadingWidgetUpdater {
                         .collect {
                             onUpdateNowPlaying(appContext)
                         }
+                }
+                launch {
+                    // The startup widget update already reads the current settings.
+                    skipLengths.drop(1).collect {
+                        onUpdateNowPlaying(appContext)
+                    }
                 }
             }
         }
@@ -253,7 +262,7 @@ object ContinueReadingWidgetUpdater {
         updateNowPlaying(context)
     }
 
-    /** Refreshes only the Now Playing widget (book, chapter or speed changed; play state is handled by [updateAll]). */
+    /** Refreshes the Now Playing widget for changes to its playback details or skip labels. */
     suspend fun updateNowPlaying(context: Context) {
         try {
             NowPlayingWidget().updateAll(context.applicationContext ?: context)

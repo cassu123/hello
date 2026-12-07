@@ -105,15 +105,25 @@ class WhatsNewTest {
         // versionCode 2 has no direct notes, so the Settings row must show the newest entry
         val entry = WhatsNewRepository.getNotesForDisplay(2)
         assertNotNull("Settings row must fall back to newest entry when currentCode has no notes", entry)
-        assertEquals(12, entry?.versionCode)
-        assertEquals("1.8.3", entry?.versionName)
+        assertEquals(13, entry?.versionCode)
+        assertEquals("1.9.0", entry?.versionName)
     }
 
     @Test
     fun getNotesForDisplay_withFutureUnknownVersion_fallsBackToNewestEntry() {
         val entry = WhatsNewRepository.getNotesForDisplay(999)
         assertNotNull(entry)
-        assertEquals(12, entry?.versionCode)
+        assertEquals(13, entry?.versionCode)
+    }
+
+    @Test
+    fun getNotesForDisplay_forVersion13_returnsNotesFor190() {
+        val entry = WhatsNewRepository.getNotesForDisplay(13)
+        assertNotNull(entry)
+        assertEquals(13, entry?.versionCode)
+        assertEquals("1.9.0", entry?.versionName)
+        assertEquals(4, entry?.items?.size)
+        assertEquals(WhatsNewTag.NEW, entry?.items?.first()?.tag)
     }
 
     @Test

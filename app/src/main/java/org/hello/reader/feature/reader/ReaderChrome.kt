@@ -43,6 +43,7 @@ import androidx.compose.material.icons.outlined.SkipNext
 import androidx.compose.material.icons.outlined.SkipPrevious
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.ui.graphics.Color
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -57,6 +58,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import org.hello.reader.core.model.AudioProgressScope
 import org.hello.reader.core.model.Book
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -118,6 +120,10 @@ internal data class AudioControls(
     val chapterTicks: List<Float> = emptyList(),
     /** Narration left in the current chapter, when chapters have timing. */
     val chapterRemainingMs: Long? = null,
+    val chapterStartMs: Long? = null,
+    val chapterEndMs: Long? = null,
+    val audioProgressScope: AudioProgressScope = AudioProgressScope.BOOK,
+    val onToggleAudioProgressScope: (() -> Unit)? = null,
     val onPreviousChapter: (() -> Unit)? = null,
     val onNextChapter: (() -> Unit)? = null,
     val onOpenChapters: (() -> Unit)? = null,
@@ -843,20 +849,85 @@ private fun ControlsSection(
             }
         }
         Spacer(Modifier.height(Spacing.M))
-        AudioScrubber(controls)
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-            Text(LibraryFormatters.position(controls.positionMs), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            controls.chapterRemainingMs?.let { left ->
-                Text(
-                    rememberLabels().timeLeftInChapter(left),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
+        val barDisplay = controls.audioBarDisplay()
+        AudioScrubber(
+            audio = controls,
+            positionOverrideMs = barDisplay.elapsedMs,
+            durationOverrideMs = barDisplay.durationMs,
+            rangeStartMs = barDisplay.rangeStartMs,
+            ticksOverride = barDisplay.ticks,
+            onSeekAbsoluteMs = controls.onSeekTo,
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
-                "−" + LibraryFormatters.position((controls.durationMs - controls.positionMs).coerceAtLeast(0L)),
+                LibraryFormatters.position(barDisplay.elapsedMs),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            val labels = rememberLabels()
+            val centerText = barDisplay.centerTimeLeftMs?.let { leftMs ->
+                when (barDisplay.effectiveScope) {
+                    AudioProgressScope.CHAPTER -> labels.timeLeftInBook(leftMs)
+                    AudioProgressScope.BOOK -> labels.timeLeftInChapter(leftMs)
+                }
+            }
+            val toggle = controls.onToggleAudioProgressScope?.takeIf { barDisplay.canToggleScope }
+            if (centerText != null) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(horizontal = Spacing.XS)
+                        .heightIn(min = Spacing.Touch)
+                        .clip(RoundedCornerShape(Spacing.Touch / 2))
+                        .then(
+                            if (toggle != null) {
+                                Modifier.clickable(
+                                    role = Role.Button,
+                                    onClickLabel = stringResource(R.string.progress_change),
+                                    onClick = toggle,
+                                )
+                            } else {
+                                Modifier
+                            },
+                        )
+                        .padding(horizontal = Spacing.XS),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Text(
+                            centerText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (toggle != null) {
+                            Icon(
+                                Icons.Rounded.SwapHoriz,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(16.dp),
+                            )
+                        }
+                    }
+                }
+            }
+            Text(
+                "−" + LibraryFormatters.position(barDisplay.remainingMs),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
             )
         }
         Spacer(Modifier.height(Spacing.M))
@@ -905,32 +976,98 @@ private fun ChapterButton(forward: Boolean, onClick: () -> Unit) {
     }
 }
 
+/** Resolved scrubber range and time labels for [ControlsSection] (book-wide vs current chapter). */
+internal data class AudioBarDisplay(
+    val effectiveScope: AudioProgressScope,
+    val canToggleScope: Boolean,
+    val rangeStartMs: Long,
+    val elapsedMs: Long,
+    val durationMs: Long,
+    val remainingMs: Long,
+    val ticks: List<Float>,
+    /** Remaining time in the *other* scope (chapter remaining in BOOK mode; book remaining in CHAPTER mode). */
+    val centerTimeLeftMs: Long?,
+)
+
+internal fun AudioControls.audioBarDisplay(): AudioBarDisplay {
+    val chStart = chapterStartMs
+    val chEnd = chapterEndMs
+    val window = if (chStart != null && chEnd != null && chEnd > chStart) chStart..chEnd else null
+    val bookRemaining = (durationMs - positionMs).coerceAtLeast(0L)
+    return if (audioProgressScope == AudioProgressScope.CHAPTER && window != null) {
+        val chDuration = (window.last - window.first).coerceAtLeast(1L)
+        val chElapsed = (positionMs - window.first).coerceIn(0L, chDuration)
+        val chRemaining = (window.last - positionMs).coerceAtLeast(0L)
+        AudioBarDisplay(
+            effectiveScope = AudioProgressScope.CHAPTER,
+            canToggleScope = true,
+            rangeStartMs = window.first,
+            elapsedMs = chElapsed,
+            durationMs = chDuration,
+            remainingMs = chRemaining,
+            ticks = emptyList(),
+            centerTimeLeftMs = bookRemaining,
+        )
+    } else {
+        val bookDuration = durationMs.coerceAtLeast(1L)
+        val bookElapsed = positionMs.coerceIn(0L, bookDuration)
+        AudioBarDisplay(
+            effectiveScope = AudioProgressScope.BOOK,
+            canToggleScope = window != null,
+            rangeStartMs = 0L,
+            elapsedMs = bookElapsed,
+            durationMs = bookDuration,
+            remainingMs = bookRemaining,
+            ticks = chapterTicks,
+            centerTimeLeftMs = window?.let { (it.last - positionMs).coerceAtLeast(0L) },
+        )
+    }
+}
+
+private data class ScrubberDrag(
+    val value: Float,
+    val rangeStartMs: Long,
+    val maxMs: Long,
+)
+
 /** Seeks on release, so dragging doesn't fire a seek per frame. */
 @Composable
 private fun AudioScrubber(
     audio: AudioControls,
     onDraggingChanged: ((Boolean) -> Unit)? = null,
+    positionOverrideMs: Long = audio.positionMs,
+    durationOverrideMs: Long = audio.durationMs,
+    rangeStartMs: Long = 0L,
+    ticksOverride: List<Float> = audio.chapterTicks,
+    onSeekAbsoluteMs: (Long) -> Unit = audio.onSeekTo,
 ) {
-    val maxMs = audio.durationMs.coerceAtLeast(1L)
-    var dragging by remember { mutableStateOf<Float?>(null) }
+    val liveMaxMs = durationOverrideMs.coerceAtLeast(1L)
+    // Snapshot rangeStartMs & maxMs when the drag begins so a chapter transition mid-drag cannot shift the seek target.
+    var dragState by remember { mutableStateOf<ScrubberDrag?>(null) }
+    val activeMaxMs = dragState?.maxMs ?: liveMaxMs
     val description = stringResource(R.string.playback_position)
     Slider(
-        value = dragging ?: audio.positionMs.coerceIn(0L, maxMs).toFloat(),
-        onValueChange = {
-            if (dragging == null) onDraggingChanged?.invoke(true)
-            dragging = it
+        value = dragState?.value ?: positionOverrideMs.coerceIn(0L, liveMaxMs).toFloat(),
+        onValueChange = { next ->
+            val current = dragState
+            if (current == null) {
+                onDraggingChanged?.invoke(true)
+                dragState = ScrubberDrag(next, rangeStartMs, liveMaxMs)
+            } else {
+                dragState = current.copy(value = next)
+            }
         },
         onValueChangeFinished = {
-            dragging?.let { audio.onSeekTo(it.toLong()) }
-            dragging = null
+            dragState?.let { onSeekAbsoluteMs(it.rangeStartMs + it.value.toLong()) }
+            dragState = null
             onDraggingChanged?.invoke(false)
         },
-        valueRange = 0f..maxMs.toFloat(),
+        valueRange = 0f..activeMaxMs.toFloat(),
         colors = SliderDefaults.colors(inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier
             .fillMaxWidth()
             .height(28.dp)
-            .chapterTicks(audio.chapterTicks, MaterialTheme.colorScheme.surfaceContainer)
+            .chapterTicks(ticksOverride, MaterialTheme.colorScheme.surfaceContainer)
             .semantics { contentDescription = description },
     )
 }

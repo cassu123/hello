@@ -45,6 +45,7 @@ class HelloApplication : Application(), ImageLoaderFactory {
             scope = container.applicationScope,
             vaultProvider = { container.vault },
             playbackSessionProvider = { container.playbackSession },
+            skipLengthsProvider = { container.readerPreferencesRepository.playbackSkipLengths },
         )
         container.applicationScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             container.localRouteMonitor.start() // SU9 (touches the vault: off the main thread)

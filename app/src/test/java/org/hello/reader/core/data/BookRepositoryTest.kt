@@ -601,7 +601,7 @@ class BookRepositoryTest {
     }
 
     @Test
-    fun `saveCheckpoint pushes Readium locator to v2 positions and handles 409 conflict by adopting remote position`() = runTest {
+    fun `a rejected Readium locator upload retains the pending device position`() = runTest {
         vault.saveProfile(profile("s1", baseUrl = baseUrl, userId = "u1", isActive = true))
 
         val local = SyncCheckpoint(
@@ -652,11 +652,10 @@ class BookRepositoryTest {
         assertEquals("/api/v2/books/b1/positions", getRequest.path)
         assertEquals("GET", getRequest.method)
 
-        // Remote position with timestamp 2000 > local 1000 was adopted
-        val adopted = checkpointDao.getCheckpoint("b1", "s1", "u1")
-        assertNotNull(adopted)
-        assertEquals("s_8", adopted?.activeSentenceId)
-        assertEquals(2000000L, adopted?.updatedAt)
+        val retained = checkpointDao.getCheckpoint("b1", "s1", "u1")
+        assertEquals("s_5", retained?.activeSentenceId)
+        assertEquals(5_000L, retained?.audioPositionMs)
+        assertEquals(true, retained?.isDirty)
     }
 
     @Test

@@ -944,6 +944,11 @@ class BookRepository(
         }
     }
 
+    /** Reads the latest device position for this copy of the book. */
+    suspend fun getSavedCheckpoint(book: Book): SyncCheckpoint? = checkpointLock.withLock {
+        storedCheckpoint(book.id, book.serverId, book.userId)
+    }
+
     /**
      * Compares this device's saved position with Storyteller's. A distinct newer cloud position
      * stays pending until the reader chooses which one to use.
@@ -988,6 +993,8 @@ class BookRepository(
                 recordConflict(SyncConflict(local.bookId, local, remote))
                 return local
             }
+            // Keep pending device progress until it uploads or the reader chooses a cloud position.
+            if (local.isDirty) return local
             if (pendingConflict(local.bookId, local.serverId, local.userId) != null) return local
         }
         if (!allowAdoption) return local

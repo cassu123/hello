@@ -1,6 +1,6 @@
 # Privacy Notice for Hello Reader
 
-**Effective Date:** October 23, 2026  
+**Effective Date:** December 6, 2026  
 **Application:** Hello Reader (`song.hello.reader`)  
 
 Hello Reader is designed with privacy in mind. This document outlines how data is handled by the application, including network communications, on-device storage, permissions, and third-party services.
@@ -15,6 +15,7 @@ The developers of Hello Reader do not operate analytics servers, user tracking d
 ## 2. Network Communications
 - **Storyteller Server:** When connected to a Storyteller server, network requests (such as catalog synchronization, book downloads, and reading position updates) are sent directly between your Android device and your designated server endpoint. No developer-operated proxy or relay is used.
 - **Dictionary Lookups (Third-Party Service):** When you highlight a word and tap "Define", the app sends an HTTPS request containing that word to the Free Dictionary API (`api.dictionaryapi.dev`). The service receives the looked-up word and your device's IP address to return definitions. This lookup occurs only when you explicitly request a definition; no account tokens or device identifiers are included.
+- **Voice & Media Browser Search:** Voice playback queries routed from Android Assistant or Android Auto are matched solely against your on-device synced library. Hello Reader does not send voice audio or search queries to external search servers.
 
 ## 3. Storage, Encryption, and Backups
 - **Downloaded Media & Library Data:** Downloaded e-books, audio files, covers, reading checkpoints, and bookmarks are stored in private application storage on your device.

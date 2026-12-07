@@ -42,33 +42,44 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import org.hello.reader.app.appContainer
+import org.hello.reader.core.data.ReaderPreferencesRepository
 import org.hello.reader.core.engine.audio.NowPlaying
 import org.hello.reader.core.engine.audio.PlaybackSession
+import org.hello.reader.core.model.PlaybackSkipLengths
 import org.hello.reader.feature.library.CoverImage
 import org.hello.reader.ui.theme.Radius
 import org.hello.reader.ui.theme.Spacing
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import org.hello.reader.R
 
-class MiniPlayerViewModel(private val session: PlaybackSession) : ViewModel() {
+class MiniPlayerViewModel(
+    private val session: PlaybackSession,
+    preferences: ReaderPreferencesRepository,
+) : ViewModel() {
     val nowPlaying: StateFlow<NowPlaying?> = session.nowPlaying
+    internal val skipLengths = preferences.playbackSkipLengths.stateIn(
+        viewModelScope, SharingStarted.Eagerly, PlaybackSkipLengths.DEFAULT,
+    )
 
     fun togglePlayPause() = session.togglePlayPause()
 
-    fun skipForward() = session.skipBy(30_000L)
+    fun skipForward() = session.skipBy(skipLengths.value.forwardMs)
 
     fun stop() = session.stop()
 
     companion object {
         val Factory = viewModelFactory {
-            initializer { MiniPlayerViewModel(appContainer.playbackSession) }
+            initializer { MiniPlayerViewModel(appContainer.playbackSession, appContainer.readerPreferencesRepository) }
         }
     }
 }
@@ -81,12 +92,14 @@ fun MiniPlayerHost(
     viewModel: MiniPlayerViewModel = viewModel(factory = MiniPlayerViewModel.Factory),
 ) {
     val nowPlaying by viewModel.nowPlaying.collectAsStateWithLifecycle()
+    val skipLengths by viewModel.skipLengths.collectAsStateWithLifecycle()
     nowPlaying?.let { playing ->
         MiniPlayer(
             nowPlaying = playing,
             onOpen = { onOpen(playing.book.id) },
             onTogglePlayPause = viewModel::togglePlayPause,
             onSkipForward = viewModel::skipForward,
+            skipForwardSeconds = skipLengths.forwardSeconds,
             onClose = viewModel::stop,
             modifier = modifier,
         )
@@ -99,6 +112,7 @@ fun MiniPlayer(
     onOpen: () -> Unit,
     onTogglePlayPause: () -> Unit,
     onSkipForward: () -> Unit,
+    skipForwardSeconds: Int,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
     isEInk: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
@@ -154,7 +168,9 @@ fun MiniPlayer(
                         )
                     }
                 }
-                val skipForwardLabel = stringResource(R.string.forward_30s)
+                val skipForwardLabel = pluralStringResource(
+                    R.plurals.skip_forward_seconds, skipForwardSeconds, skipForwardSeconds,
+                )
                 Box(
                     Modifier
                         .size(36.dp)
@@ -172,7 +188,7 @@ fun MiniPlayer(
                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Text(
-                        "30",
+                        skipForwardSeconds.toString(),
                         fontSize = 8.sp,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

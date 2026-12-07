@@ -68,6 +68,8 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReaderViewModelTest {
@@ -538,6 +540,39 @@ class ReaderViewModelTest {
         assertEquals("c2s2", mode.activeSentenceId)
         assertEquals("Departure", mode.chapterTitle)
         assertEquals(1, mode.chapterIndex)
+    }
+
+    @Test
+    fun `a page turn during the opening cloud request is saved on pause`() = readerTest {
+        seedBook(type = BookMediaType.EBOOK_ONLY)
+        val requestStarted = CompletableDeferred<Unit>()
+        val respond = CountDownLatch(1)
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                if (request.method != "GET" || request.path != "/api/v2/books/b1/positions") {
+                    return MockResponse().setResponseCode(404)
+                }
+                requestStarted.complete(Unit)
+                check(respond.await(10, TimeUnit.SECONDS))
+                return MockResponse().setBody(
+                    """{"locator":{"href":"Text/ch1.xhtml","locations":{"fragments":["c1s1"],"totalProgression":0.0}},"timestamp":2000}""",
+                )
+            }
+        }
+        try {
+            val vm = viewModel()
+            eventually { requestStarted.await() }
+            assertFalse(vm.sessionLoaded.value)
+            vm.onVisibleElementChanged("c2s2")
+            vm.onLifecyclePause()
+
+            assertEquals("c2s2", checkpointDao.getCheckpoint("b1", "s1", "u1")?.activeSentenceId)
+            respond.countDown()
+            eventually { vm.sessionLoaded.first { it } }
+            assertEquals("c2s2", (vm.readerMode.value as ReaderMode.ReadingOnly).activeSentenceId)
+        } finally {
+            respond.countDown()
+        }
     }
 
     private fun twoDiscAudioEpub(): String {
@@ -1680,5 +1715,68 @@ class ReaderViewModelTest {
         } finally {
             deferredScope.cancel()
         }
+    }
+
+    @Test
+    fun `toggling narration off while paused and paged away keeps visible element instead of jumping back to highlight`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        val opened = vm.awaitMode { it is ReaderMode.ReadaloudSynced } as ReaderMode.ReadaloudSynced
+        assertEquals("c1s1", opened.highlight?.elementId)
+
+        vm.setFollowingNarration(false)
+        vm.onVisibleElementChanged("c2s1")
+        vm.toggleSynchronizedNarration()
+
+        val mode = vm.readerMode.value as ReaderMode.ReadingOnly
+        assertEquals("c2s1", vm.readingAnchor.value)
+        assertEquals("c2s1", mode.activeSentenceId)
+        assertEquals(1, mode.chapterIndex)
+
+        val saved = eventually {
+            checkpointDao.observeCheckpoint("b1", "s1", "u1").first { it?.activeSentenceId == "c2s1" }
+        }
+        assertEquals("c2s1", saved?.activeSentenceId)
+        assertEquals(1, saved?.chapterIndex)
+    }
+
+    @Test
+    fun `toggling narration off while following keeps highlight element`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+        vm.seekToMs(10_000L) // advance to c1s2 so a highlight checkpoint is saved
+        val synced = vm.readerMode.value as ReaderMode.ReadaloudSynced
+        assertEquals("c1s2", synced.highlight?.elementId)
+        assertTrue(vm.isFollowingNarration.value)
+
+        vm.onVisibleElementChanged("c2s1")
+        vm.toggleSynchronizedNarration()
+
+        val mode = vm.readerMode.value as ReaderMode.ReadingOnly
+        assertEquals("c1s2", vm.readingAnchor.value)
+        assertEquals("c1s2", mode.activeSentenceId)
+
+        val saved = eventually {
+            checkpointDao.observeCheckpoint("b1", "s1", "u1").first { it?.activeSentenceId == "c1s2" }
+        }
+        assertEquals("c1s2", saved?.activeSentenceId)
+    }
+
+    @Test
+    fun `returning from audio-only view while paused keeps highlight element`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        val opened = vm.awaitMode { it is ReaderMode.ReadaloudSynced } as ReaderMode.ReadaloudSynced
+        assertEquals("c1s1", opened.highlight?.elementId)
+
+        vm.setFollowingNarration(false)
+        vm.onVisibleElementChanged("c2s1")
+        vm.setAudioOnlyView(true)
+        vm.setAudioOnlyView(false)
+
+        val mode = vm.readerMode.value as ReaderMode.ReadingOnly
+        assertEquals("c1s1", vm.readingAnchor.value)
+        assertEquals("c1s1", mode.activeSentenceId)
     }
 }

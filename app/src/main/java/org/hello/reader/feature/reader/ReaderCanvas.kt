@@ -185,7 +185,8 @@ internal fun canStepGuidedComic(
  * screen, the canvas scrolls (or turns the page) to it. [scrollRequests] bring
  * an element into view on demand (jump-to from the notebook).
  * [onVisibleElementChanged] reports the first paragraph on screen, which the
- * top bar uses for its bookmark toggle.
+ * top bar uses for its bookmark toggle. [onReadingPositionChanged] reports
+ * movement after the canvas has restored its position.
  */
 @Composable
 fun ReaderCanvas(
@@ -223,6 +224,7 @@ fun ReaderCanvas(
     comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
     chromeVisible: Boolean = false,
     isComicBook: Boolean = isComicBookContent(isFixedLayoutOrComic = false, sentences = sentences),
+    onReadingPositionChanged: (String?) -> Unit = {},
 ) {
     val currentOnSpreadGutter by rememberUpdatedState(onSpreadGutterChanged)
     if (layoutMode != ReadingLayoutMode.PAGED) {
@@ -234,7 +236,7 @@ fun ReaderCanvas(
                 sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
                 decorations, gestures, scrollRequests, onVisibleElementChanged, modifier, resumedElementId, eInkOptimized, onClearResumeHighlight,
                 onActiveElementVisible, isFollowingNarration, onFollowingNarrationChanged,
-                backgroundColor, pageProgressionDirection, onCurrentPageHasImageChanged,
+                backgroundColor, pageProgressionDirection, onCurrentPageHasImageChanged, onReadingPositionChanged,
             )
             ReadingLayoutMode.PAGED -> PagedCanvas(
                 sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
@@ -242,7 +244,7 @@ fun ReaderCanvas(
                 resumedElementId, onClearResumeHighlight, onActiveElementVisible, currentOnSpreadGutter,
                 isFollowingNarration, onFollowingNarrationChanged, narrationProgress,
                 fontFamilyName, customFontUri, pageProgressionDirection, onCurrentPageHasImageChanged,
-                comicReadingMode, chromeVisible, isComicBook,
+                comicReadingMode, chromeVisible, isComicBook, onReadingPositionChanged,
             )
         }
     }
@@ -271,13 +273,14 @@ private fun ContinuousCanvas(
     backgroundColor: Color,
     pageProgressionDirection: String,
     onCurrentPageHasImageChanged: (Boolean) -> Unit,
+    onReadingPositionChanged: (String?) -> Unit,
 ) {
     val density = LocalDensity.current
     val listState = rememberLazyListState()
     val indexById = remember(sentences) { sentences.withIndex().associate { it.value.elementId to it.index } }
     val currentOnVisible by rememberUpdatedState(onVisibleElementChanged)
+    val currentOnReadingPosition by rememberUpdatedState(onReadingPositionChanged)
     val currentOnImageChanged by rememberUpdatedState(onCurrentPageHasImageChanged)
-    var initialAnchorScrolled by remember(sentences) { mutableStateOf(false) }
 
     val visibleHasImage by remember(sentences, listState) {
         derivedStateOf {
@@ -335,19 +338,15 @@ private fun ContinuousCanvas(
             }
     }
 
-    LaunchedEffect(listState, sentences) {
+    LaunchedEffect(listState, indexById, initialAnchorElementId) {
+        initialAnchorElementId?.let(indexById::get)?.let { listState.scrollToItem(it) }
+        var firstReport = true
         snapshotFlow { sentences.getOrNull(listState.firstVisibleItemIndex)?.elementId }
-            .distinctUntilChanged()
-            .collect { currentOnVisible(it) }
-    }
-    LaunchedEffect(initialAnchorElementId, indexById) {
-        if (!initialAnchorScrolled && initialAnchorElementId != null) {
-            val index = indexById[initialAnchorElementId]
-            if (index != null) {
-                listState.scrollToItem(index)
-                initialAnchorScrolled = true
+            .collect { elementId ->
+                currentOnVisible(elementId)
+                if (!firstReport) currentOnReadingPosition(elementId)
+                firstReport = false
             }
-        }
     }
     LaunchedEffect(activeElementId, indexById, isFollowingNarration) {
         val index = activeElementId?.let(indexById::get) ?: return@LaunchedEffect
@@ -471,6 +470,7 @@ private fun PagedCanvas(
     comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
     chromeVisible: Boolean = false,
     isComicBook: Boolean = false,
+    onReadingPositionChanged: (String?) -> Unit,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -685,8 +685,11 @@ private fun PagedCanvas(
         }
 
         // The paragraph at the top of the current page: kept across re-pagination (font/size/width changes).
-        var anchorElementId by remember { mutableStateOf<String?>(null) }
+        var anchorElementId by remember(sentences) { mutableStateOf<String?>(null) }
+        var lastRestoredAnchor by remember(sentences) { mutableStateOf<String?>(null) }
+        var spreadRestored by remember(current, isDualPage, initialAnchorElementId) { mutableStateOf(false) }
         val currentOnVisible by rememberUpdatedState(onVisibleElementChanged)
+        val currentOnReadingPosition by rememberUpdatedState(onReadingPositionChanged)
         val currentOnPage by rememberUpdatedState(onPageChanged)
 
         val scope = rememberCoroutineScope()
@@ -776,11 +779,11 @@ private fun PagedCanvas(
                 }
         }
 
-        // Initial restore: navigates to the saved reading position without blocking the spread observer.
-        LaunchedEffect(current, isDualPage) {
-            val targetPage = (anchorElementId ?: initialAnchorElementId ?: activeElementId)?.let {
+        LaunchedEffect(current, isDualPage, initialAnchorElementId) {
+            val requestedAnchor = initialAnchorElementId?.takeIf { it != lastRestoredAnchor }
+            val targetPage = (requestedAnchor ?: anchorElementId ?: initialAnchorElementId)?.let {
                 narrationIndex?.pageOf(it)
-            } ?: 0
+            } ?: narrationIndex?.pageForNarration(currentActiveElementId, currentNarrationProgress()) ?: 0
             val targetSpread = if (isDualPage) targetPage / 2 else targetPage
             val clamped = targetSpread.coerceIn(0, (spreadCount - 1).coerceAtLeast(0))
             if (effectiveAnimation == PageTurnAnimation.CURL) {
@@ -788,15 +791,19 @@ private fun PagedCanvas(
             } else {
                 pagerState.scrollToPage(clamped)
             }
+            lastRestoredAnchor = initialAnchorElementId
+            spreadRestored = true
         }
 
-        // Spread observer: updates visible element and page counts as the spread changes.
-        LaunchedEffect(current, isDualPage, effectiveAnimation) {
+        // Wait for the pager's scroll to settle before reporting the restored spread.
+        LaunchedEffect(current, isDualPage, effectiveAnimation, initialAnchorElementId) {
+            var firstReport = true
             snapshotFlow {
-                if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
+                if (!spreadRestored) null
+                else if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
             }
-                .distinctUntilChanged()
                 .collect { spreadIndex ->
+                    if (spreadIndex == null) return@collect
                     val visiblePage = if (isDualPage) spreadIndex * 2 else spreadIndex
                     val visiblePages = (visiblePage until visiblePage + if (isDualPage) 2 else 1)
                         .mapNotNull { current.getOrNull(it) }
@@ -806,6 +813,8 @@ private fun PagedCanvas(
                     val onScreen = visiblePages.flatMap { it.fragments }
                     anchorElementId = (onScreen.firstOrNull { it.start == 0 } ?: onScreen.firstOrNull())?.sentence?.elementId
                     currentOnVisible(anchorElementId)
+                    if (!firstReport) currentOnReadingPosition(anchorElementId)
+                    firstReport = false
                     currentOnPage(visiblePage, current.size)
                 }
         }
@@ -838,7 +847,7 @@ private fun PagedCanvas(
             snapshotFlow {
                 val elementId = currentActiveElementId
                 val following = currentIsFollowing
-                if (!following || elementId == null) {
+                if (!spreadRestored || !following || elementId == null) {
                     null
                 } else {
                     val targetPage = narrationIndex?.pageForNarration(elementId, currentNarrationProgress())

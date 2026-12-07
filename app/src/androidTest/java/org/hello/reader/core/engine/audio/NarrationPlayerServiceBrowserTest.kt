@@ -2,6 +2,8 @@ package org.hello.reader.core.engine.audio
 
 import android.content.ComponentName
 import android.media.browse.MediaBrowser
+import android.media.session.PlaybackState
+import android.os.SystemClock
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -104,7 +106,84 @@ class NarrationPlayerServiceBrowserTest {
             org.junit.Assert.assertFalse("untrusted must not have library command $code", untrusted.contains(code))
             assertTrue("trusted keeps library command $code", full.contains(code))
         }
-        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_REWIND_30))
-        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_FORWARD_30))
+        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_SKIP_BACK))
+        assertTrue(untrusted.contains(NarrationPlayerService.COMMAND_SKIP_FORWARD))
+    }
+
+    /**
+     * Issue 1 (2026-12-06): the notification's back arrow rewound to the chapter start.
+     * System UI draws the slots beside Play/Pause from the platform session: it shows
+     * "previous"/"next" when the PlaybackState advertises ACTION_SKIP_TO_PREVIOUS/NEXT, and our
+     * player maps those to chapter jumps. With the seconds skips in SLOT_BACK/SLOT_FORWARD,
+     * Media3 drops those actions and publishes our skips first.
+     */
+    @Test(timeout = 30_000)
+    fun platformSessionShowsSecondsSkipsBesidePlayNotChapterJumps() {
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val component = ComponentName(context, NarrationPlayerService::class.java)
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val connectedLatch = CountDownLatch(1)
+        var connectionFailed = false
+        var mediaBrowser: MediaBrowser? = null
+
+        instrumentation.runOnMainSync {
+            mediaBrowser = MediaBrowser(
+                context,
+                component,
+                object : MediaBrowser.ConnectionCallback() {
+                    override fun onConnected() = connectedLatch.countDown()
+                    override fun onConnectionFailed() {
+                        connectionFailed = true
+                        connectedLatch.countDown()
+                    }
+                },
+                null,
+            )
+            mediaBrowser?.connect()
+        }
+        assertTrue("MediaBrowser should connect within 10s", connectedLatch.await(10, TimeUnit.SECONDS))
+        assertTrue("MediaBrowser connection should not fail", !connectionFailed)
+        val browser = mediaBrowser!!
+
+        try {
+            val controller = android.media.session.MediaController(context, browser.sessionToken)
+            val expectedActions = listOf(
+                NarrationPlayerService.ACTION_SKIP_BACK,
+                NarrationPlayerService.ACTION_SKIP_FORWARD,
+                NarrationPlayerService.ACTION_PREV_CHAPTER,
+                NarrationPlayerService.ACTION_NEXT_CHAPTER,
+            )
+            // The session publishes its state asynchronously after connect; poll for it.
+            var state: PlaybackState? = null
+            val deadline = SystemClock.elapsedRealtime() + 10_000L
+            while (SystemClock.elapsedRealtime() < deadline) {
+                state = controller.playbackState
+                if (state != null && state.customActions.map { it.action } == expectedActions) break
+                SystemClock.sleep(100L)
+            }
+            val published = checkNotNull(state) { "platform session never published a PlaybackState" }
+
+            assertEquals(expectedActions, published.customActions.map { it.action })
+            assertEquals(
+                "back slot must not be 'previous' (chapter jump)",
+                0L,
+                published.actions and PlaybackState.ACTION_SKIP_TO_PREVIOUS,
+            )
+            assertEquals(
+                "forward slot must not be 'next' (chapter jump)",
+                0L,
+                published.actions and PlaybackState.ACTION_SKIP_TO_NEXT,
+            )
+            // Default reader lengths: back 15 s, forward 30 s.
+            assertEquals("Back 15 seconds", published.customActions[0].name.toString())
+            assertEquals("Forward 30 seconds", published.customActions[1].name.toString())
+        } finally {
+            instrumentation.runOnMainSync {
+                try {
+                    browser.disconnect()
+                } catch (_: Throwable) {
+                }
+            }
+        }
     }
 }

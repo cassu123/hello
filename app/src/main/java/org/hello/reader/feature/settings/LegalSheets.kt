@@ -254,6 +254,13 @@ fun OpenSourceLicensesSheet(onDismiss: () -> Unit) {
             }
 
             LegalSection(
+                title = stringResource(R.string.licenses_app_title),
+                content = stringResource(R.string.licenses_app_body, CommunityLinks.GITHUB_URL),
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            LegalSection(
                 title = stringResource(R.string.licenses_fonts_title),
                 content = stringResource(R.string.licenses_fonts_body),
             )

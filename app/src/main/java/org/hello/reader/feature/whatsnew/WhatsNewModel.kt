@@ -32,6 +32,16 @@ data class WhatsNewEntry(
 object WhatsNewRepository {
 
     val RELEASE_NOTES: Map<Int, WhatsNewEntry> = mapOf(
+        13 to WhatsNewEntry(
+            versionCode = 13,
+            versionName = "1.9.0",
+            items = listOf(
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_1),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_2),
+                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v13_item_4),
+            ),
+        ),
         12 to WhatsNewEntry(
             versionCode = 12,
             versionName = "1.8.3",

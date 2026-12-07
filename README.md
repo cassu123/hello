@@ -10,7 +10,7 @@ Hello Reader is an Android reader and player for [Storyteller](https://storytell
 - **Integrated Audio Players**:
   - **Docked Reader Mini-Player**: In-book card displaying cover art, chapter title, book progress, play/pause, and expand controls, collapsible into a compact floating pill.
   - **Persistent Mini-Player**: Bottom bar across Home, Library, Series, Collections, Book Detail, and Notebook screens when audio is loaded in the background.
-  - **Full-Screen Audio Player**: Modal sheet with cover artwork, chapter scrubber, transport controls (skip 15s, previous/next chapter, play/pause), playback speed (`0.5x`–`3.5x` in `0.05x` steps), sleep timer (15, 30, 60 minutes, or end of chapter with fade-out), smart rewind, and chapter list.
+  - **Full-Screen Audio Player**: Modal sheet with cover artwork, chapter scrubber, transport controls (configurable 5–120 s skip back/forward, previous/next chapter, play/pause), playback speed (`0.5x`–`3.5x` in `0.05x` steps), sleep timer (15, 30, 60 minutes, or end of chapter with fade-out), smart rewind, and chapter list.
 - **Flexible Page Layouts & Page Curl**: Read in paginated mode or continuous vertical scroll. Paginated mode supports interactive page-curl (`Flip`), slide, cover, or instant page turns, two-page book spreads on tablets and unfolded foldables, and half-opened tabletop posture layouts.
 - **Comic Book Guided Panel View**: Client-side automatic comic panel detection for EPUB 3 comics, CBZ archives, and PDFs (no server or file edits required) with an instant **Full Page** ↔ **Guided Panels** toggle, LTR and RTL (Manga) reading order, smooth camera transitions (instant 0 ms snaps on E-Ink), full-page peek, and floating edge navigation chevrons.
 - **E-Ink Mode**: Automatic detection (with manual override) for Onyx Boox, Hisense, Kobo, Tolino, PocketBook, Supernote, Boyue/Meebook, Bigme, and InkPalm e-ink devices. Disables animations and translucency, uses flat high-contrast borders, supports volume-button page turns, and performs configurable periodic full-screen refreshes to clear ghosting.
@@ -18,7 +18,7 @@ Hello Reader is an Android reader and player for [Storyteller](https://storytell
 - **Annotations, Notebook, Search & Dictionary**: Create color-coded highlights, text notes, and bookmarks; review and export them to Markdown from the in-book sheet or the global Notebook tab; search full book text; and look up word definitions via the Free Dictionary API.
 - **Tap-to-change Progress**: Tap the bottom of the page to show the page, percent of chapter or book, time left in chapter or book (from your reading speed, or the narration at its playback speed), or nothing.
 - **Typography & Custom Themes**: Read with bundled fonts (Literata, Atkinson Hyperlegible, Inter, OpenDyslexic, Google Sans Flex, Lora, Source Serif 4, EB Garamond, Crimson Pro, Newsreader, Bitter, Figtree, Nunito, Lexend, Quicksand) or sideload custom `.ttf`/`.otf` font files. Customize font size, line height, paragraph spacing, letter spacing, margins, text alignment, and built-in or custom day/night color themes.
-- **Android Auto & Home-Screen Widgets**: Browse and play from Continue Listening, Audiobooks, and Readalouds in Android Auto, and customize the Jetpack Glance Continue Reading, Downloaded Books, and Now Playing home-screen widgets.
+- **Android Auto, Voice & Home-Screen Widgets**: Browse, search and play from Continue Listening, Audiobooks, and Readalouds in Android Auto, say "Okay Google, play <book> on Hello", and customize the Jetpack Glance Continue Reading, Downloaded Books, and Now Playing home-screen widgets with synced skip intervals.
 
 ## Requirements
 
@@ -78,7 +78,7 @@ app/src/main/java/org/hello/reader/
 
 Copyright (C) 2026 River Song
 
-Hello is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; see [`LICENSE`](LICENSE) for the full text.
+Hello is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; see [`LICENSE`](LICENSE) for the full text. Corresponding source code is available at [https://github.com/cassu123/hello](https://github.com/cassu123/hello).
 
 Bundled fonts (Literata, Atkinson Hyperlegible, Inter, OpenDyslexic, Google Sans Flex, Lora, Source Serif 4, EB Garamond, Crimson Pro, Newsreader, Bitter, Figtree, Nunito, Lexend, Quicksand and Baloo 2) are under the SIL Open Font License 1.1; their licenses are in [`app/src/main/assets/licenses/`](app/src/main/assets/licenses/) and viewable in-app under **Settings → About → Open Source Licenses**.
 

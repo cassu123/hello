@@ -210,6 +210,7 @@ class ReaderViewModel(
     fun restartReadingClock() = speedTracker.restartClock()
 
     private val _readingAnchor = MutableStateFlow<String?>(null)
+    private var lastVisibleElementId: String? = null
 
     /**
      * Paragraph the text should show while reading silently: the saved position on open and where
@@ -347,8 +348,6 @@ class ReaderViewModel(
     private var currentPreferredMode: PreferredReaderMode? = null
     private var interactionGeneration: Long = 0L
     private var hasDirtyUserPosition: Boolean = false
-    private var hasUserMovedSinceRestore: Boolean = false
-    private var lastRestoredElementId: String? = null
     private var lastSavedFingerprint: CheckpointFingerprint? = null
     private var wasStoppedInBackground: Boolean = false
     private var hasPromotedToReadingThisSession = false
@@ -449,6 +448,7 @@ class ReaderViewModel(
     private fun openBookSession() {
         // Opening writes lastOpenedAt, which re-emits the library; one open at a time.
         if (sessionJob?.isActive == true) return
+        lastVisibleElementId = null
         ReaderPerfTracker.onSessionOpen()
         sessionJob = viewModelScope.launch {
             try {
@@ -461,9 +461,8 @@ class ReaderViewModel(
                     return@launch
                 }
                 // Still playing from an earlier visit (mini player): carry on rather than reload.
-                val live = playback.attach(bookId, owner)
-                val checkpoints = bookRepository.observeCheckpoints().first()
-                val localCheckpoint = checkpoints[bookId]
+                val live = playback.attach(book, owner)
+                val localCheckpoint = bookRepository.getSavedCheckpoint(book)
 
                 val downloads = bookRepository.observeDownloadsForBook(bookId).firstOrNull() ?: emptyList()
                 val downloadedMap = downloads.filter { it.downloadStatus == DownloadStatus.DOWNLOADED }.associateBy { it.format }
@@ -582,14 +581,12 @@ class ReaderViewModel(
                 )
                 stateMachine.setPlaybackSpeed(savedSettings.playbackSpeed)
                 _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-                lastRestoredElementId = resolvedLocal?.activeSentenceId ?: _readingAnchor.value
                 lastSavedFingerprint = if (currentBook.isLocal && resolvedLocal == null) {
                     null
                 } else {
                     currentCheckpoint()?.fingerprint()
                 }
                 hasDirtyUserPosition = false
-                hasUserMovedSinceRestore = false
 
                 // After openBook: the retry's same-book check reads the state machine.
                 if (resolvedCoverUri == null && !currentBook.coverUrl.isNullOrBlank() && resolveArtwork != null) {
@@ -608,14 +605,21 @@ class ReaderViewModel(
                 }
 
                 if (live != null) {
-                    // The audio is the freshest position there is; skip the server sync's override.
-                    stateMachine.onAudioPositionChanged(live.positionMs)
+                    // Sample again after loading the content, while the player still owns this book.
+                    val livePosition = playback.currentPositionMs(owner) ?: live.positionMs
+                    if (livePosition != null) updateLiveAudioPosition(livePosition)
                     if (resolvedMode == PreferredReaderMode.READING && live.isPlaying) {
                         audioController.pause()
                         stateMachine.disableSynchronizedNarration()
                         _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-                        lastRestoredElementId = _readingAnchor.value
-                        persistCurrentCheckpoint()
+                        if (_readingAnchor.value != null) {
+                            persistCurrentCheckpoint()
+                        } else {
+                            // The live position can be between SMIL clips. Keep the saved text anchor.
+                            stateMachine.openBook(currentBook, resolvedLocal, loadedSmilNodes, preferAudioOnOpen = false)
+                            _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
+                            hasDirtyUserPosition = false
+                        }
                     } else if (live.isPlaying) {
                         stateMachine.onPlay()
                         startPlaybackTicker()
@@ -630,11 +634,12 @@ class ReaderViewModel(
                 val synced = bookRepository.syncBookPosition(bookId).getOrNull()
                 val resolvedSynced = resolveCheckpoint(synced?.takeIf { it.belongsTo(currentBook) }, content)
                 val conflictPending = bookRepository.observePositionConflict(bookId).first() != null
-                if (!conflictPending && interactionGeneration == genBeforeSync && resolvedSynced != null && resolvedSynced != resolvedLocal) {
+                if (!conflictPending && interactionGeneration == genBeforeSync && resolvedSynced != null &&
+                    resolvedSynced.fingerprint() != resolvedLocal?.fingerprint()
+                ) {
                     applySyncedCheckpoint(currentBook, resolvedSynced)
                     lastSavedFingerprint = currentCheckpoint()?.fingerprint()
                     hasDirtyUserPosition = false
-                    hasUserMovedSinceRestore = false
                 }
                 startPeriodicSync()
                 _sessionLoaded.value = true
@@ -714,13 +719,12 @@ class ReaderViewModel(
         if (book.mediaType != BookMediaType.READALOUD) return
         val narrationMode = stateMachine.state.value
         // A paused player can return to text-only reading without leaving the page tied to the audio bookmark.
+        // The audio-only view has no paging, so keep the anchor at the audio highlight.
         if (!enabled && narrationMode is ReaderMode.ReadaloudSynced &&
             narrationMode.playbackState == SyncedPlaybackState.PAUSED
         ) {
             stateMachine.disableSynchronizedNarration()
             _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-            lastRestoredElementId = _readingAnchor.value
-            hasUserMovedSinceRestore = false
         }
         val mode = when {
             enabled -> PreferredReaderMode.LISTENING
@@ -754,6 +758,12 @@ class ReaderViewModel(
                 syncLiveAudioPositionToStateMachine()
                 audioController.pause()
                 stateMachine.disableSynchronizedNarration()
+                val visible = lastVisibleElementId
+                if (!_isFollowingNarration.value && visible != null) {
+                    val percent = progressPercentForElement(visible) ?: mode.progressPercent
+                    stateMachine.onReadingPositionChanged(visible, percent)
+                    syncChapter(stateMachine.state.value)
+                }
                 _shouldOpenAudioOnlyView.value = false
                 persistPreferredMode(mode.book, PreferredReaderMode.READING)
                 _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
@@ -909,17 +919,19 @@ class ReaderViewModel(
         viewModelScope.launch { preferencesRepository.saveReadingWordsPerMinute(learned) }
     }
 
-    fun onVisibleElementChanged(elementId: String?) {
-        if (elementId == null) return
-        learnReadingSpeed(elementId)
-        if (stateMachine.state.value !is ReaderMode.ReadingOnly) return
-        if (!_sessionLoaded.value) return
-        if (!hasUserMovedSinceRestore && elementId == lastRestoredElementId) return
-        hasUserMovedSinceRestore = true
+    private fun progressPercentForElement(elementId: String): Float? {
         val items = _sentences.value
         val index = items.indexOfFirst { it.elementId == elementId }
-        if (index < 0) return
-        val percent = if (items.size <= 1) 0f else index * 100f / (items.size - 1)
+        if (index < 0) return null
+        return if (items.size <= 1) 0f else index * 100f / (items.size - 1)
+    }
+
+    fun onVisibleElementChanged(elementId: String?) {
+        if (elementId == null) return
+        lastVisibleElementId = elementId
+        learnReadingSpeed(elementId)
+        if (stateMachine.state.value !is ReaderMode.ReadingOnly) return
+        val percent = progressPercentForElement(elementId) ?: return
         val prev = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
         stateMachine.onReadingPositionChanged(elementId, percent)
         if (elementId != prev || hasDirtyUserPosition) {
@@ -1005,7 +1017,6 @@ class ReaderViewModel(
             applySyncedCheckpoint(book, resolved)
             lastSavedFingerprint = currentCheckpoint()?.fingerprint()
             hasDirtyUserPosition = false
-            hasUserMovedSinceRestore = false
         }
     }
 
@@ -1031,7 +1042,6 @@ class ReaderViewModel(
             startPlaybackTicker()
         }
         _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
-        lastRestoredElementId = _readingAnchor.value ?: checkpoint.activeSentenceId
 
         if (book.mediaType == BookMediaType.AUDIO_ONLY) {
             _resumedAudioNotice.value = ResumedAudioNotice(
@@ -1058,7 +1068,7 @@ class ReaderViewModel(
                     persistCurrentCheckpoint()
                     break
                 }
-                val hardwarePosMs = audioController.currentPositionMs()
+                val hardwarePosMs = playback.currentPositionMs(owner)
                 when (val mode = stateMachine.state.value) {
                     is ReaderMode.ReadaloudSynced -> {
                         if (mode.playbackState != SyncedPlaybackState.PLAYING) break
@@ -1160,17 +1170,16 @@ class ReaderViewModel(
             val book = currentBook() ?: return@launch
             if (book.isLocal || isCurrentlyPlaying()) return@launch
             val genBeforeSync = interactionGeneration
-            val beforeCheckpoint = currentCheckpoint()
+            val savedCheckpoint = bookRepository.getSavedCheckpoint(book)
             val synced = bookRepository.syncBookPosition(bookId).getOrNull()
                 ?.takeIf { it.belongsTo(book) } ?: return@launch
             val conflictPending = bookRepository.observePositionConflict(bookId).first() != null
-            if (conflictPending || isCurrentlyPlaying() || interactionGeneration != genBeforeSync) return@launch
-            val resolvedSynced = loadedContent?.let { resolveCheckpoint(synced, it) } ?: synced
-            if (beforeCheckpoint == null || resolvedSynced.fingerprint() != beforeCheckpoint.fingerprint()) {
+            if (conflictPending || hasDirtyUserPosition || isCurrentlyPlaying() || interactionGeneration != genBeforeSync) return@launch
+            if (synced.fingerprint() != savedCheckpoint?.fingerprint()) {
+                val resolvedSynced = loadedContent?.let { resolveCheckpoint(synced, it) } ?: synced
                 applySyncedCheckpoint(book, resolvedSynced)
                 lastSavedFingerprint = currentCheckpoint()?.fingerprint()
                 hasDirtyUserPosition = false
-                hasUserMovedSinceRestore = false
             }
         }
     }
@@ -1184,13 +1193,15 @@ class ReaderViewModel(
     private fun syncLiveAudioPositionToStateMachine() {
         val mode = stateMachine.state.value
         if ((mode is ReaderMode.ReadaloudSynced || mode is ReaderMode.ListeningOnly) && audioController.hasLoadedMedia) {
-            val currentPos = audioPositionMs() ?: 0L
-            audioController.currentPositionMs()?.let { liveMs ->
-                if (liveMs != currentPos) {
-                    hasDirtyUserPosition = true
-                    stateMachine.onAudioPositionChanged(liveMs)
-                }
-            }
+            playback.currentPositionMs(owner)?.let(::updateLiveAudioPosition)
+        }
+    }
+
+    private fun updateLiveAudioPosition(positionMs: Long) {
+        val currentPosition = audioPositionMs() ?: return
+        if (positionMs != currentPosition) {
+            hasDirtyUserPosition = true
+            stateMachine.onAudioPositionChanged(positionMs)
         }
     }
 
@@ -1209,7 +1220,7 @@ class ReaderViewModel(
                 playbackSpeed = playbackSpeed,
                 bookId = book.id,
             )
-            playback.markLoaded(owner, bookId)
+            playback.markLoaded(owner, book)
         } else if (loadedAudioFile != null) {
             audioController.prepareFile(
                 audioFile = loadedAudioFile!!,
@@ -1220,7 +1231,7 @@ class ReaderViewModel(
                 playbackSpeed = playbackSpeed,
                 bookId = book.id,
             )
-            playback.markLoaded(owner, bookId)
+            playback.markLoaded(owner, book)
         }
     }
 

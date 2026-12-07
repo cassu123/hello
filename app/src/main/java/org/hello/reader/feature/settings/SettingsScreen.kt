@@ -70,6 +70,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -78,6 +80,7 @@ import org.hello.reader.BuildConfig
 import org.hello.reader.R
 import org.hello.reader.core.model.ComicReadingMode
 import org.hello.reader.core.model.DarkModePreference
+import org.hello.reader.core.model.PlaybackSkipLengths
 import org.hello.reader.core.model.ReaderSettings
 import org.hello.reader.core.model.ReaderThemePreset
 import org.hello.reader.core.model.ReadingLayoutMode
@@ -303,6 +306,18 @@ fun SettingsScreen(
                         onStep = viewModel::stepPlaybackSpeed,
                     )
                     SettingsDivider()
+                    SkipIntervalRow(
+                        title = stringResource(R.string.skip_back_duration),
+                        seconds = PlaybackSkipLengths.clamp(settings.skipBackSeconds),
+                        onStep = viewModel::stepSkipBack,
+                    )
+                    SettingsDivider()
+                    SkipIntervalRow(
+                        title = stringResource(R.string.skip_forward_duration),
+                        seconds = PlaybackSkipLengths.clamp(settings.skipForwardSeconds),
+                        onStep = viewModel::stepSkipForward,
+                    )
+                    SettingsDivider()
                     SettingsSwitchRow(
                         title = stringResource(R.string.smart_rewind),
                         supporting = stringResource(R.string.smart_rewind_hint),
@@ -480,16 +495,63 @@ internal fun formatSpeed(speed: Float): String = LibraryFormatters.speed(speed)
 
 @Composable
 private fun SpeedRow(speed: Float, onStep: (Float) -> Unit) {
-    SettingsRow(
+    StepperRow(
         title = stringResource(R.string.narration_speed),
+        valueText = formatSpeed(speed),
+        canDecrease = speed > SettingsViewModel.MIN_SPEED,
+        canIncrease = speed < SettingsViewModel.MAX_SPEED,
+        decreaseLabel = stringResource(R.string.slower),
+        increaseLabel = stringResource(R.string.faster),
+        onDecrease = { onStep(-0.1f) },
+        onIncrease = { onStep(0.1f) },
+    )
+}
+
+@Composable
+private fun SkipIntervalRow(title: String, seconds: Int, onStep: (Int) -> Unit) {
+    StepperRow(
+        title = title,
+        valueText = stringResource(R.string.skip_seconds_value, seconds),
+        valueDescription = pluralStringResource(R.plurals.skip_duration_seconds, seconds, seconds),
+        canDecrease = seconds > PlaybackSkipLengths.MIN_SECONDS,
+        canIncrease = seconds < PlaybackSkipLengths.MAX_SECONDS,
+        decreaseLabel = stringResource(R.string.skip_shorter),
+        increaseLabel = stringResource(R.string.skip_longer),
+        onDecrease = { onStep(-PlaybackSkipLengths.STEP_SECONDS) },
+        onIncrease = { onStep(PlaybackSkipLengths.STEP_SECONDS) },
+    )
+}
+
+@Composable
+private fun StepperRow(
+    title: String,
+    valueText: String,
+    canDecrease: Boolean,
+    canIncrease: Boolean,
+    decreaseLabel: String,
+    increaseLabel: String,
+    onDecrease: () -> Unit,
+    onIncrease: () -> Unit,
+    valueDescription: String? = null,
+) {
+    SettingsRow(
+        title = title,
         trailing = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = { onStep(-0.1f) }, enabled = speed > SettingsViewModel.MIN_SPEED) {
-                    Icon(Icons.Outlined.Remove, contentDescription = stringResource(R.string.slower))
+                IconButton(onClick = onDecrease, enabled = canDecrease) {
+                    Icon(Icons.Outlined.Remove, contentDescription = decreaseLabel)
                 }
-                Text(formatSpeed(speed), style = MaterialTheme.typography.labelLarge)
-                IconButton(onClick = { onStep(0.1f) }, enabled = speed < SettingsViewModel.MAX_SPEED) {
-                    Icon(Icons.Outlined.Add, contentDescription = stringResource(R.string.faster))
+                Text(
+                    valueText,
+                    style = MaterialTheme.typography.labelLarge,
+                    modifier = if (valueDescription != null) {
+                        Modifier.semantics { contentDescription = valueDescription }
+                    } else {
+                        Modifier
+                    },
+                )
+                IconButton(onClick = onIncrease, enabled = canIncrease) {
+                    Icon(Icons.Outlined.Add, contentDescription = increaseLabel)
                 }
             }
         },

@@ -83,6 +83,13 @@ enum class ReaderProgressDisplay {
     NOTHING,
 }
 
+/** What the audio player screen's scrubber bar and time labels show. */
+@Serializable
+enum class AudioProgressScope {
+    BOOK,
+    CHAPTER,
+}
+
 /**
  * Remembered reading or listening presentation mode for a book, so reopening or
  * resuming returns to whichever experience the user was last using.
@@ -236,6 +243,7 @@ data class ReaderSettings(
     val brightnessFollowSystem: Boolean = true,
     val brightnessPercent: Int = 100,
     val progressDisplay: ReaderProgressDisplay = ReaderProgressDisplay.PAGE,
+    val audioProgressScope: AudioProgressScope = AudioProgressScope.BOOK,
     val fullRefreshIntervalPages: Int = if (org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk) 10 else 0,
     val eInkImageFilterMode: EInkImageFilterMode = EInkImageFilterMode.AUTO,
     val comicReadingMode: ComicReadingMode = ComicReadingMode.PAGE,
