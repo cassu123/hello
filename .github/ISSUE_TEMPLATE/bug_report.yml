@@ -1,0 +1,93 @@
+name: Bug or Error Report
+description: Report a crash, bug, sync issue, playback problem, or unexpected behavior in Hello Reader
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue with Hello Reader!
+        **Privacy reminder:** Please remove any Storyteller server URLs, usernames, tokens, or passwords before pasting logs or screenshots.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Where did the issue happen?
+      options:
+        - EPUB Reader & Pagination
+        - Comic / PDF & Guided Panels
+        - Synchronized Readaloud & Audio Playback
+        - Voice Search & Android Auto
+        - Home-Screen Widgets
+        - Storyteller Server Sync & Downloads
+        - Local File Import / Offline Library
+        - Settings, Themes & E-Ink Mode
+        - Crash on Launch or Background
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug or error clearly, including what you expected to happen instead.
+      placeholder: Example — Turning narration off while paused jumped back a page instead of staying on my current page.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: How can someone reproduce this?
+      placeholder: |
+        1. Open an audiobook or readaloud book
+        2. Tap '...'
+        3. See error or unexpected behavior
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: App version
+      description: Found under Settings → About (for example, 1.9.0).
+      placeholder: "1.9.0"
+    validations:
+      required: true
+
+  - type: input
+    id: device
+    attributes:
+      label: Device & Android version
+      description: Include phone/tablet/foldable or E-Ink model (e.g., Pixel 8, Boox Go Color 7) and Android version.
+      placeholder: "Pixel 8, Android 15"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: source
+    attributes:
+      label: Book source
+      options:
+        - Self-hosted Storyteller v2 server
+        - Local imported file (EPUB / M4B / MP3 / CBZ / PDF)
+        - Both / Not book-specific
+    validations:
+      required: true
+
+  - type: textarea
+    id: crash_log
+    attributes:
+      label: Crash report or logs (optional)
+      description: |
+        If the app crashed, open **Settings → About → Share crash report** on your device and paste the output here. Nothing is sent automatically.
+      render: text
+      placeholder: "Hello Reader crash report..."
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Extra context or screenshots (optional)
+      description: You can drag and drop screenshots directly here, or note E-Ink mode / Storyteller server version.

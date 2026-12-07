@@ -1,0 +1,26 @@
+name: Feature Request
+description: Suggest a new capability or improvement for Hello Reader
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What would you like to do, or what problem does this solve?
+      placeholder: Explain how you read or listen and what feels missing or awkward today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Suggested solution
+      placeholder: Describe how you'd expect the feature or setting to work.
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: Device or usage context (optional)
+      placeholder: Phone, tablet, foldable, E-Ink device, Android Auto, Storyteller server, etc.

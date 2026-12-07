@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Questions & Community Discussion (Discord)
+    url: https://discord.gg/MVCdrfwFpE
+    about: Ask setup questions, share reading setups, or discuss Storyteller compatibility on Discord.
+  - name: Privacy Notice
+    url: https://github.com/cassu123/hello/blob/main/PRIVACY.md
+    about: Review what local diagnostics exist and what stays on your device before sharing logs.
