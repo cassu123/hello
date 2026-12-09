@@ -155,12 +155,13 @@ class ReaderViewModelTest {
         readingStatus: String? = null,
         readingStatusLabel: String? = null,
         coverUrl: String? = null,
+        durationSeconds: Long = 600L,
     ) = runBlocking {
         bookDao.upsertBooks(
             listOf(
                 BookEntity(
                     id = id, serverId = serverId, userId = userId, title = "Synced Book", authors = "[\"River Song\"]",
-                    narrators = "[]", coverUrl = coverUrl, description = null, mediaType = type, durationSeconds = 600L,
+                    narrators = "[]", coverUrl = coverUrl, description = null, mediaType = type, durationSeconds = durationSeconds,
                     totalChapters = 1, downloadStatus = downloadStatus, downloadProgress = if (downloadStatus == DownloadStatus.DOWNLOADED) 1f else 0f,
                     localFilePath = filePath, tags = "[]", createdAt = 0L, lastOpenedAt = null, localAudioPath = audioPath,
                     hasAudiobook = hasAudiobook, hasEbook = hasEbook, hasReadaloud = hasReadaloud,
@@ -223,13 +224,15 @@ class ReaderViewModelTest {
         }
     }
 
-    /** A readaloud EPUB with two chapters of two sentences each: 0-20s and 20-40s, titled by its nav. */
-    private fun twoChapterEpub(): String {
+    /** A readaloud EPUB with two titled chapters and two sentences per chapter. */
+    private fun twoChapterEpub(withNarrationGaps: Boolean = false): String {
         val file = tmp.newFile("two-chapters.epub")
+        val firstClipStart = if (withNarrationGaps) 1 else 0
+        val clipEndPadding = if (withNarrationGaps) 1 else 0
         fun smil(chapter: Int, offsetSeconds: Int) = """
             <smil><body>
-              <par><text src="../Text/ch$chapter.xhtml#c${chapter}s1"/><audio src="../Audio/book.mp3" clipBegin="${offsetSeconds}s" clipEnd="${offsetSeconds + 10}s"/></par>
-              <par><text src="../Text/ch$chapter.xhtml#c${chapter}s2"/><audio src="../Audio/book.mp3" clipBegin="${offsetSeconds + 10}s" clipEnd="${offsetSeconds + 20}s"/></par>
+              <par><text src="../Text/ch$chapter.xhtml#c${chapter}s1"/><audio src="../Audio/book.mp3" clipBegin="${offsetSeconds + firstClipStart}s" clipEnd="${offsetSeconds + 10 - clipEndPadding}s"/></par>
+              <par><text src="../Text/ch$chapter.xhtml#c${chapter}s2"/><audio src="../Audio/book.mp3" clipBegin="${offsetSeconds + 10}s" clipEnd="${offsetSeconds + 20 - clipEndPadding}s"/></par>
             </body></smil>
         """
         fun xhtml(chapter: Int) =
@@ -1127,7 +1130,13 @@ class ReaderViewModelTest {
     private class FakeAudioController : AudioPlaybackController {
         var positionMs: Long? = null
         var lastSeekMs: Long? = null
+        var playbackRequestedListener: ((Boolean) -> Unit)? = null
         var isPlaying = false
+            set(value) {
+                val changed = field != value
+                field = value
+                if (changed) playbackRequestedListener?.invoke(value)
+            }
         var stopped = false
         var prepareCount = 0
         val speeds = mutableListOf<Float>()
@@ -1179,6 +1188,9 @@ class ReaderViewModelTest {
         override fun setVolume(volume: Float) = Unit
         override fun currentPositionMs(): Long? = positionMs
         override fun isPlaybackRequested(): Boolean = isPlaying
+        override fun setOnPlaybackRequestedChanged(listener: ((Boolean) -> Unit)?) {
+            playbackRequestedListener = listener
+        }
         override fun stop() {
             isPlaying = false
             stopped = true
@@ -1778,5 +1790,154 @@ class ReaderViewModelTest {
         val mode = vm.readerMode.value as ReaderMode.ReadingOnly
         assertEquals("c1s1", vm.readingAnchor.value)
         assertEquals("c1s1", mode.activeSentenceId)
+    }
+
+    @Test
+    fun `skipByMs backward does not clamp to zero when totalDurationMs is stale or zero`() = readerTest {
+        seedBook(type = BookMediaType.AUDIO_ONLY, audioPath = audioFile(), filePath = null, durationSeconds = 0L)
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ListeningOnly }
+        vm.seekToMs(10_000L)
+        audio.positionMs = 20_000L
+        vm.skipByMs(-5_000L)
+        val mode = vm.readerMode.value as ReaderMode.ListeningOnly
+        assertEquals(15_000L, mode.audioPositionMs)
+    }
+
+    @Test
+    fun `skipByMs minus 15s uses live position after external pause and resume without VM play`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        audio.positionMs = 5_000L
+        vm.togglePlayPause()
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+
+        audio.isPlaying = false // external pause (notification / lock screen)
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(SyncedPlaybackState.PAUSED, (vm.readerMode.value as ReaderMode.ReadaloudSynced).playbackState)
+
+        // External resume plays forward without calling ReaderViewModel.play().
+        audio.isPlaying = true
+        audio.positionMs = 35_000L
+        vm.skipByMs(-15_000L)
+
+        assertEquals(20_000L, audio.lastSeekMs)
+        assertEquals(20_000L, (vm.readerMode.value as ReaderMode.ReadaloudSynced).audioPositionMs)
+    }
+
+    @Test
+    fun `external resume after external pause restarts ticker and updates highlights nowPlaying and saved checkpoint`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        audio.positionMs = 5_000L
+        vm.togglePlayPause()
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals("c1s1", (vm.readerMode.value as ReaderMode.ReadaloudSynced).highlight?.elementId)
+
+        // External pause stops playback cleanly.
+        audio.isPlaying = false
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+        assertEquals(SyncedPlaybackState.PAUSED, (vm.readerMode.value as ReaderMode.ReadaloudSynced).playbackState)
+
+        // External resume restarts ticker, moves highlights/nowPlaying into chapter 2, and persists on later pause.
+        audio.isPlaying = true
+        audio.positionMs = 25_000L
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+
+        val resumedMode = vm.readerMode.value as ReaderMode.ReadaloudSynced
+        assertEquals(SyncedPlaybackState.PLAYING, resumedMode.playbackState)
+        assertEquals(25_000L, resumedMode.audioPositionMs)
+        assertEquals("c2s1", resumedMode.highlight?.elementId)
+        assertEquals(true, playback.nowPlaying.value?.isPlaying)
+        assertEquals(25_000L, playback.nowPlaying.value?.positionMs)
+
+        audio.isPlaying = false
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+        val saved = repository.getSavedCheckpoint(resumedMode.book)
+        assertEquals(25_000L, saved?.audioPositionMs)
+    }
+
+    @Test
+    fun `external resume while paused on open starts tracking without tapping in-app play`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        val initial = vm.awaitMode { it is ReaderMode.ReadaloudSynced } as ReaderMode.ReadaloudSynced
+        assertEquals(SyncedPlaybackState.PAUSED, initial.playbackState)
+
+        audio.positionMs = 25_000L
+        audio.isPlaying = true
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+
+        val active = vm.readerMode.value as ReaderMode.ReadaloudSynced
+        assertEquals(SyncedPlaybackState.PLAYING, active.playbackState)
+        assertEquals("c2s1", active.highlight?.elementId)
+    }
+
+    @Test
+    fun `previousChapter uses live player position after external advance before ticker runs`() = readerTest {
+        seedBook(filePath = twoChapterEpub())
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        audio.positionMs = 21_000L // 1s into Chapter 2 (< 3s restart threshold)
+        vm.togglePlayPause()
+        mainDispatcher.scheduler.advanceTimeBy(250L)
+        mainDispatcher.scheduler.runCurrent()
+
+        // External pause/seek or advance moves playback 8s into Chapter 2 (> 3s threshold) before next tick.
+        audio.positionMs = 28_000L
+        vm.previousChapter()
+
+        assertEquals(20_000L, audio.lastSeekMs)
+    }
+
+    @Test
+    fun `jump to narration uses the end of the preceding sentence in a short gap`() = readerTest {
+        seedBook(filePath = twoChapterEpub(withNarrationGaps = true))
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+        vm.setFollowingNarration(false)
+        vm.seekToMs(9_500L)
+        val mode = vm.readerMode.value as ReaderMode.ReadaloudSynced
+        assertNull(mode.highlight)
+        assertEquals(NarrationTarget("c1s1", 1f), vm.narrationTarget(mode))
+
+        val received = CompletableDeferred<ReaderScrollTarget>()
+        val collect = launch(mainDispatcher, start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
+            received.complete(vm.scrollRequests.first())
+        }
+        vm.jumpToActiveNarration()
+        assertEquals(ReaderScrollTarget("c1s1", narrationProgress = 1f), received.await())
+        assertEquals(9_500L, audio.lastSeekMs)
+        assertTrue(vm.isFollowingNarration.value)
+        collect.join()
+    }
+
+    @Test
+    fun `narration tracking starts at the first sentence and stays within the nearby document`() = readerTest {
+        seedBook(filePath = twoChapterEpub(withNarrationGaps = true))
+        val vm = viewModel()
+        vm.awaitMode { it is ReaderMode.ReadaloudSynced }
+
+        vm.seekToMs(500L)
+        assertEquals(NarrationTarget("c1s1", 0f), vm.narrationTarget(vm.readerMode.value))
+        vm.seekToMs(20_000L)
+        assertNull(vm.narrationTarget(vm.readerMode.value))
+        vm.setFollowingNarration(false)
+        vm.jumpToActiveNarration()
+        assertFalse(vm.isFollowingNarration.value)
+        vm.seekToMs(50_000L)
+        assertNull(vm.narrationTarget(vm.readerMode.value))
     }
 }

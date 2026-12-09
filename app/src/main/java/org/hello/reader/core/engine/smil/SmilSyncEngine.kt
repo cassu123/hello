@@ -70,6 +70,32 @@ class SmilSyncEngine(nodes: List<SmilParNode> = emptyList()) {
     }
 
     /**
+     * Keeps the narration location through short pauses in one document and near the book ends.
+     * A longer pause or a gap between documents has no unambiguous reading location.
+     */
+    fun lookupNearbyHighlight(positionMs: Long): HighlightEvent? {
+        val first = sortedNodes.firstOrNull() ?: return null
+        var low = 0
+        var high = sortedNodes.lastIndex
+        while (low <= high) {
+            val mid = (low + high) ushr 1
+            if (sortedNodes[mid].clipBeginMs <= positionMs) {
+                low = mid + 1
+            } else {
+                high = mid - 1
+            }
+        }
+        val previous = sortedNodes.getOrNull(high)
+            ?: return first.takeIf { it.clipBeginMs - positionMs <= MAX_TRACKING_GAP_MS }?.toHighlightEvent()
+        val next = sortedNodes.getOrNull(low)
+        val gapEndMs = next?.clipBeginMs ?: positionMs
+        return previous.takeIf {
+            (next == null || it.textHref == next.textHref) &&
+                gapEndMs - it.clipEndMs <= MAX_TRACKING_GAP_MS
+        }?.toHighlightEvent()
+    }
+
+    /**
      * Advances the sync engine to [positionMs] and emits a new [HighlightEvent] only when
      * the active sentence changes.
      */
@@ -103,4 +129,8 @@ class SmilSyncEngine(nodes: List<SmilParNode> = emptyList()) {
 
     private fun normalizePath(path: String): String =
         path.trim().trimStart('/').replace('\\', '/')
+
+    private companion object {
+        const val MAX_TRACKING_GAP_MS = 2_000L
+    }
 }

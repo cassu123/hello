@@ -4,18 +4,22 @@ import org.hello.reader.core.engine.audio.AudioPlaybackController
 import org.hello.reader.core.engine.audio.BackgroundHandoff
 import org.hello.reader.core.engine.audio.PlaybackOwner
 import org.hello.reader.core.engine.audio.PlaybackSession
+import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.engine.smil.ChapterParagraph
 import org.hello.reader.core.engine.smil.SmilParNode
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.SyncCheckpoint
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -59,7 +63,9 @@ class PlaybackSessionTest {
 
     private class Reader : PlaybackOwner {
         var pausedBySession = false
+        var handoff: BackgroundHandoff? = null
         override fun pauseFromSession() { pausedBySession = true }
+        override fun currentHandoff(): BackgroundHandoff? = handoff
     }
 
     private val book = Book(id = "b1", serverId = "s1", title = "Book", authors = listOf("A"), mediaType = BookMediaType.READALOUD)
@@ -119,6 +125,7 @@ class PlaybackSessionTest {
         val last = saved.last()
         assertEquals(70_000L, last.audioPositionMs)
         assertEquals(1, last.chapterIndex)
+        assertEquals("2.xhtml", last.readingCfi)
         assertEquals("p2", last.activeSentenceId)
         assertTrue(last.isDirty)
     }
@@ -173,6 +180,45 @@ class PlaybackSessionTest {
         audio.playing = false
         advanceTimeBy(PlaybackSession.TICK_MS + 1)
         assertFalse(session.nowPlaying.value!!.isPlaying)
+    }
+
+    @Test
+    fun `reopening right after an outside pause saves the current audiobook track`() = sessionTest { session, audio, saved ->
+        val audiobook = book.copy(mediaType = BookMediaType.AUDIO_ONLY)
+        val tracks = listOf(
+            AudioTrackItem(File("first.mp3"), "first.mp3", 0L, 60_000L),
+            AudioTrackItem(File("second.mp3"), "second.mp3", 60_000L, 60_000L),
+        )
+        val audioHandoff = handoff.copy(
+            book = audiobook,
+            checkpoint = handoff.checkpoint.copy(readingCfi = "first.mp3", activeSentenceId = "t=10.000"),
+            smilNodes = emptyList(),
+            chapters = BookChapters.buildFromTracks(tracks),
+            audioTracks = tracks,
+        )
+        session.startFromLibrary(audioHandoff, tracks, startMs = 10_000L)
+
+        audio.position = 72_500L
+        audio.pause()
+        val resumed = session.attach(audiobook, Reader())
+
+        assertEquals(72_500L, resumed?.positionMs)
+        assertEquals(false, resumed?.isPlaying)
+        val checkpoint = saved.single()
+        assertEquals(72_500L, checkpoint.audioPositionMs)
+        assertEquals("second.mp3", checkpoint.readingCfi)
+        assertEquals("t=12.500", checkpoint.activeSentenceId)
+    }
+
+    @Test
+    fun `service teardown after stopping playback cannot save the old starting position`() = sessionTest { session, audio, saved ->
+        session.playThenClose(audio)
+        audio.position = 72_500L
+        audio.pause()
+        session.stop()
+
+        assertEquals(72_500L, saved.single().audioPositionMs)
+        assertNull(session.snapshotAndStop())
     }
 
     @Test
@@ -472,4 +518,538 @@ class PlaybackSessionTest {
         assertNull(session.nowPlaying.value)
         assertTrue(audio.stopped)
     }
+
+    private class PendingConnectFakeAudio : AudioPlaybackController {
+        var failNextConnect = false
+        var nextConnectGate: CompletableDeferred<Boolean>? = null
+        var connected = false
+        var playing = false
+        var position = 0L
+        var mediaId: String? = null
+        var lastSpeed: Float? = null
+        private var pendingSetup: (() -> Unit)? = null
+        private var pendingSeekMs: Long? = null
+        private var pendingPlay = false
+
+        override var hasLoadedMedia = false
+            private set
+
+        override fun prepareFile(audioFile: File, title: String, artist: String?, artworkUri: String?, initialPositionMs: Long, playbackSpeed: Float) = Unit
+
+        override fun prepareTracks(
+            tracks: List<AudioTrackItem>,
+            title: String,
+            artist: String?,
+            artworkUri: String?,
+            initialPositionMs: Long,
+            playbackSpeed: Float,
+            bookId: String?,
+        ) {
+            hasLoadedMedia = tracks.isNotEmpty()
+            pendingSeekMs = null
+            val setup: () -> Unit = {
+                lastSpeed = playbackSpeed
+                position = initialPositionMs
+                if (!bookId.isNullOrBlank()) {
+                    mediaId = "${PlaybackSession.mediaIdPrefix(bookId)}0"
+                }
+            }
+            if (connected) setup() else pendingSetup = setup
+        }
+
+        override fun play() {
+            if (!hasLoadedMedia) return
+            if (connected) playing = true else pendingPlay = true
+        }
+
+        override fun pause() {
+            pendingPlay = false
+            if (connected) playing = false
+        }
+
+        override fun seekTo(positionMs: Long) {
+            if (!hasLoadedMedia) return
+            if (connected) position = positionMs else pendingSeekMs = positionMs
+        }
+
+        override fun setSpeed(speed: Float) { lastSpeed = speed }
+        override fun setVolume(volume: Float) = Unit
+        override fun currentPositionMs(): Long? = if (connected && hasLoadedMedia) position else null
+        override fun currentMediaId(): String? = if (connected) mediaId else null
+        override fun isPlaybackRequested(): Boolean? = if (!hasLoadedMedia) null else if (connected) playing else if (pendingPlay) true else null
+
+        private fun completeConnect() {
+            connected = true
+            pendingSetup?.invoke()
+            pendingSetup = null
+            pendingSeekMs?.let {
+                position = it
+                pendingSeekMs = null
+            }
+            if (pendingPlay) {
+                pendingPlay = false
+                playing = true
+            }
+        }
+
+        fun deliverLateConnectionCallback() {
+            completeConnect()
+        }
+
+        private fun failConnect() {
+            connected = false
+            hasLoadedMedia = false
+            pendingSetup = null
+            pendingSeekMs = null
+            pendingPlay = false
+        }
+
+        override suspend fun awaitReady(timeoutMs: Long): Boolean {
+            if (connected) return true
+            val gate = nextConnectGate
+            if (gate != null) {
+                val ok = withTimeoutOrNull(timeoutMs) { gate.await() }
+                if (ok == true) {
+                    completeConnect()
+                    return true
+                }
+                if (ok == false) failConnect()
+                return false
+            }
+            if (failNextConnect) {
+                failConnect()
+                return false
+            }
+            completeConnect()
+            return true
+        }
+
+        override fun stop() {
+            playing = false
+            hasLoadedMedia = false
+            pendingSetup = null
+            pendingSeekMs = null
+            pendingPlay = false
+        }
+
+        override fun release() {
+            stop()
+            connected = false
+        }
+    }
+
+    @Test
+    fun `snapshotAndStop captures open reader handoff while keeping open reader attached`() = sessionTest { session, audio, _ ->
+        val reader = Reader()
+        reader.handoff = handoff
+        session.attach(book, reader)
+        session.markLoaded(reader, book)
+        audio.position = 72_000L
+
+        val snapshot = session.snapshotAndStop()
+        assertNotNull(snapshot)
+        assertEquals(72_000L, snapshot!!.audioPositionMs)
+        assertTrue(reader.pausedBySession)
+        // S1: controller media was stopped so widget Play must not delegate to empty media,
+        // while the open reader remains attached for subsequent publish/detach calls.
+        assertFalse(session.hasActivePlayback())
+        assertNull(session.currentPositionMs(reader))
+        assertNull(session.snapshotAndStop())
+
+        // S1: Open reader remains attached and can still publish updates and detach cleanly.
+        val update = org.hello.reader.core.engine.audio.NowPlaying(book, "Two", 72_000, 120_000, false, 1f)
+        session.publish(reader, update)
+        assertEquals(update, session.nowPlaying.value)
+        session.detach(reader, handoff)
+        assertFalse(session.hasActivePlayback())
+    }
+
+    @Test
+    fun `skipBy backward with zero or stale totalDurationMs never clamps past current position`() = sessionTest { session, audio, _ ->
+        val zeroTotalHandoff = handoff.copy(
+            checkpoint = handoff.checkpoint.copy(audioPositionMs = 95_000L, totalDurationMs = 0L),
+        )
+        val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+        session.startFromLibrary(zeroTotalHandoff, tracks, startMs = 95_000L)
+        audio.position = 95_000L
+        advanceTimeBy(PlaybackSession.TICK_MS)
+        runCurrent()
+
+        session.skipBy(-15_000L)
+        assertEquals(80_000L, audio.position)
+        assertEquals(80_000L, session.nowPlaying.value?.positionMs)
+    }
+
+    @Test
+    fun `skipBy backward with stale positive totalDurationMs smaller than live position does not clamp down`() = sessionTest { session, audio, _ ->
+        val stalePositiveTotalHandoff = handoff.copy(
+            checkpoint = handoff.checkpoint.copy(audioPositionMs = 55_000L, totalDurationMs = 60_000L),
+        )
+        val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+        session.startFromLibrary(stalePositiveTotalHandoff, tracks, startMs = 55_000L)
+        audio.position = 95_000L
+        advanceTimeBy(PlaybackSession.TICK_MS)
+        runCurrent()
+
+        session.skipBy(-15_000L)
+        assertEquals(80_000L, audio.position)
+        assertEquals(80_000L, session.nowPlaying.value?.positionMs)
+    }
+
+    @Test
+    fun `skipBy forward with unknown totalDurationMs is not clamped to current position`() = sessionTest { session, audio, _ ->
+        val zeroTotalHandoff = handoff.copy(
+            checkpoint = handoff.checkpoint.copy(audioPositionMs = 50_000L, totalDurationMs = 0L),
+        )
+        val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+        session.startFromLibrary(zeroTotalHandoff, tracks, startMs = 50_000L)
+        audio.position = 50_000L
+        advanceTimeBy(PlaybackSession.TICK_MS)
+        runCurrent()
+
+        session.skipBy(30_000L)
+        assertEquals(80_000L, audio.position)
+        assertEquals(80_000L, session.nowPlaying.value?.positionMs)
+    }
+
+    @Test
+    fun `skipBy samples live player position instead of stale background tick position`() = sessionTest { session, audio, _ ->
+        val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+        session.startFromLibrary(handoff, tracks, startMs = 50_000L)
+        audio.position = 50_000L
+        advanceTimeBy(PlaybackSession.TICK_MS)
+        runCurrent()
+
+        // Player advances before the next tick runs; skipBy must offset from live 62s, not stale 50s.
+        audio.position = 62_000L
+        session.skipBy(-15_000L)
+        assertEquals(47_000L, audio.position)
+    }
+
+    @Test
+    fun `startFromLibraryAndAwait awaits controller readiness`() = sessionTest { session, audio, _ ->
+        val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+        val ready = session.startFromLibraryAndAwait(handoff, tracks, startMs = 30_000L)
+        assertTrue(ready)
+        assertTrue(audio.playing)
+        assertEquals(30_000L, audio.position)
+    }
+
+    @Test
+    fun `startFromLibraryAndAwait cleans up on failed connection so widget retry succeeds`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            audio.failNextConnect = true
+
+            val firstReady = session.startFromLibraryAndAwait(handoff, tracks, startMs = 30_000L)
+            assertFalse(firstReady)
+            assertFalse(session.hasActivePlayback())
+            assertNull(session.nowPlaying.value)
+            assertFalse(audio.hasLoadedMedia)
+            assertFalse(audio.playing)
+
+            // Retry once service connection recovers: starts cleanly and plays at checkpoint.
+            audio.failNextConnect = false
+            val retryReady = session.startFromLibraryAndAwait(handoff, tracks, startMs = 30_000L)
+            assertTrue(retryReady)
+            assertTrue(session.hasActivePlayback())
+            assertTrue(audio.playing)
+            assertEquals(30_000L, audio.position)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `startFromLibraryAndAwait waits for delayed connection and plays when ready`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            val connectGate = CompletableDeferred<Boolean>()
+            audio.nextConnectGate = connectGate
+
+            val attempt = async {
+                session.startFromLibraryAndAwait(handoff, tracks, startMs = 42_000L, timeoutMs = 5_000L)
+            }
+            runCurrent()
+            assertFalse(attempt.isCompleted)
+            assertFalse(audio.playing)
+
+            connectGate.complete(true)
+            assertTrue(attempt.await())
+            assertTrue(audio.playing)
+            assertEquals(42_000L, audio.position)
+            assertTrue(session.hasActivePlayback())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `startFromLibraryAndAwait timeout cancels pending start so late connect cannot play and retry succeeds`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            val slowGate = CompletableDeferred<Boolean>()
+            audio.nextConnectGate = slowGate
+
+            val timedOutAttempt = async {
+                session.startFromLibraryAndAwait(handoff, tracks, startMs = 42_000L, timeoutMs = 1_000L)
+            }
+            advanceTimeBy(1_001L)
+            runCurrent()
+            assertFalse(timedOutAttempt.await())
+            assertFalse(session.hasActivePlayback())
+            assertFalse(audio.hasLoadedMedia)
+            assertFalse(audio.playing)
+
+            // Late completion of the timed-out connection must not trigger playback unexpectedly.
+            slowGate.complete(true)
+            audio.deliverLateConnectionCallback()
+            runCurrent()
+            assertFalse(audio.playing)
+            assertFalse(session.hasActivePlayback())
+
+            // A subsequent widget retry starts and plays normally.
+            audio.connected = false
+            audio.nextConnectGate = null
+            val retryReady = session.startFromLibraryAndAwait(handoff, tracks, startMs = 42_000L)
+            assertTrue(retryReady)
+            assertTrue(audio.playing)
+            assertEquals(42_000L, audio.position)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `widget start during suspended persistAndStop checkpoint write is not killed by cleanup`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val saved = mutableListOf<SyncCheckpoint>()
+        val writeGate = CompletableDeferred<Unit>()
+        var blockFirstWrite = true
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession(
+            controllerFactory = { audio },
+            saveCheckpoint = { cp ->
+                if (blockFirstWrite && cp.bookId == "b1") {
+                    blockFirstWrite = false
+                    writeGate.await()
+                }
+                saved += cp
+            },
+            scope = scope,
+            clock = { testScheduler.currentTime },
+        )
+        try {
+            val tracksA = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            assertTrue(session.startFromLibraryAndAwait(handoff, tracksA, startMs = 10_000L))
+            audio.position = 75_000L
+            advanceTimeBy(PlaybackSession.TICK_MS)
+            runCurrent()
+
+            val shutdownGen = session.currentGeneration()
+            var beforePersistPaused = false
+            var postPersistKilledService = false
+            val shutdown = async {
+                session.persistAndStop(
+                    expectedGeneration = shutdownGen,
+                    onBeforePersist = {
+                        beforePersistPaused = true
+                        audio.pause()
+                    },
+                    onStillCurrentAfterPersist = {
+                        postPersistKilledService = true
+                        audio.pause()
+                        audio.stop()
+                    },
+                )
+            }
+            runCurrent()
+            assertTrue(beforePersistPaused)
+            assertFalse(shutdown.isCompleted)
+
+            // Widget Play arrives while persistAndStop is suspended writing b1's checkpoint.
+            assertTrue(session.startFromLibraryAndAwait(handoffB, tracksB, startMs = 20_000L))
+            assertTrue(audio.playing)
+            assertEquals("b2", session.nowPlaying.value?.book?.id)
+
+            // Old checkpoint write completes; task-removal cleanup must NOT kill b2 playback.
+            writeGate.complete(Unit)
+            assertFalse(shutdown.await())
+            assertFalse(postPersistKilledService)
+            assertTrue(audio.playing)
+            assertTrue(session.hasActivePlayback())
+            assertEquals("b2", session.nowPlaying.value?.book?.id)
+            assertTrue(saved.any { it.bookId == "b1" && it.audioPositionMs == 75_000L })
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `persistAndStop invokes post-persist shutdown when no newer playback started`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val writeGate = CompletableDeferred<Unit>()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession(
+            controllerFactory = { audio },
+            saveCheckpoint = { writeGate.await() },
+            scope = scope,
+            clock = { testScheduler.currentTime },
+        )
+        try {
+            val tracksA = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            assertTrue(session.startFromLibraryAndAwait(handoff, tracksA, startMs = 10_000L))
+
+            val shutdownGen = session.currentGeneration()
+            var postPersistKilledService = false
+            val shutdown = async {
+                session.persistAndStop(
+                    expectedGeneration = shutdownGen,
+                    onStillCurrentAfterPersist = {
+                        postPersistKilledService = true
+                        audio.pause()
+                        audio.stop()
+                    },
+                )
+            }
+            runCurrent()
+            assertFalse(shutdown.isCompleted)
+
+            writeGate.complete(Unit)
+            assertTrue(shutdown.await())
+            assertTrue(postPersistKilledService)
+            assertFalse(audio.playing)
+            assertFalse(session.hasActivePlayback())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `widget falls back to startFromLibrary after snapshotAndStop clears media while reader is still open`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            var toggleCalls = 0
+            val reader = object : PlaybackOwner {
+                var paused = false
+                override fun pauseFromSession() { paused = true }
+                override fun togglePlayPause() {
+                    toggleCalls++
+                    audio.play()
+                }
+                override fun currentHandoff(): BackgroundHandoff = handoff
+            }
+            val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            session.attach(book, reader)
+            audio.prepareTracks(tracks, book.title, "A", null, 72_000L, 1f, book.id)
+            assertTrue(session.awaitControllerReadyForTest())
+            session.markLoaded(reader, book)
+
+            // Service onDestroy calls snapshotAndStop() before reader onCleared/detach runs.
+            val snapshot = session.snapshotAndStop()
+            assertEquals(72_000L, snapshot?.audioPositionMs)
+            assertTrue(reader.paused)
+            assertFalse(audio.hasLoadedMedia)
+
+            // Widget Play arrives before detach: hasActivePlayback() must be false so widget
+            // falls back to startFromLibraryAndAwait instead of no-op'ing via reader.togglePlayPause().
+            assertFalse(session.hasActivePlayback())
+            assertEquals(0, toggleCalls)
+            assertTrue(session.startFromLibraryAndAwait(handoff, tracks, startMs = 72_000L))
+            assertTrue(audio.playing)
+            assertEquals(72_000L, audio.position)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `widget toggles open paused reader when reader media is still loaded`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            var toggleCalls = 0
+            val reader = object : PlaybackOwner {
+                override fun pauseFromSession() = Unit
+                override fun togglePlayPause() {
+                    toggleCalls++
+                    audio.play()
+                }
+                override fun currentHandoff(): BackgroundHandoff = handoff
+            }
+            val tracks = listOf(AudioTrackItem(File("b1.mp3"), "b1.mp3", 0L, 120_000L))
+            session.attach(book, reader)
+            audio.prepareTracks(tracks, book.title, "A", null, 30_000L, 1f, book.id)
+            assertTrue(session.awaitControllerReadyForTest())
+            session.markLoaded(reader, book)
+            audio.pause()
+
+            assertTrue(session.hasActivePlayback())
+            session.togglePlayPause()
+            assertEquals(1, toggleCalls)
+            assertTrue(audio.playing)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `hasActivePlayback is false when open reader has no loaded audio media`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            val ebook = book.copy(id = "ebook-1", mediaType = BookMediaType.EBOOK_ONLY)
+            val reader = Reader()
+            session.attach(ebook, reader)
+
+            assertFalse(audio.hasLoadedMedia)
+            assertFalse(session.hasActivePlayback())
+
+            // Even if markLoaded were set without controller media loaded, widget must fall back.
+            session.markLoaded(reader, ebook)
+            assertFalse(session.hasActivePlayback())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `hasActivePlayback is true when attached owner publishes NowPlaying and clears on snapshotAndStop`() = runTest {
+        val audio = PendingConnectFakeAudio()
+        val scope = TestScope(testScheduler)
+        val session = PlaybackSession({ audio }, {}, scope, clock = { testScheduler.currentTime })
+        try {
+            var skipDelta: Long? = null
+            val reader = object : PlaybackOwner {
+                override fun pauseFromSession() = Unit
+                override fun skipBy(deltaMs: Long) { skipDelta = deltaMs }
+            }
+            session.attach(book, reader)
+            session.publish(reader, org.hello.reader.core.engine.audio.NowPlaying(book, "Chapter 1", 45_000L, 180_000L, false, 1f))
+
+            assertTrue(session.hasActivePlayback())
+            session.skipBy(-15_000L)
+            assertEquals(-15_000L, skipDelta)
+
+            session.publish(reader, null)
+            assertFalse(session.hasActivePlayback())
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    private suspend fun PlaybackSession.awaitControllerReadyForTest(): Boolean = controller.awaitReady(5_000L)
 }

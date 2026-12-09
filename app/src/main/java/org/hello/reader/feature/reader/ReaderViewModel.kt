@@ -77,7 +77,10 @@ import kotlinx.coroutines.flow.combine
 data class ReaderScrollTarget(
     val elementId: String,
     val pauseAutoFollow: Boolean = false,
+    val narrationProgress: Float = 0f,
 )
+
+data class NarrationTarget(val elementId: String, val progress: Float)
 
 data class ReaderSentenceItem(
     val elementId: String,
@@ -171,6 +174,14 @@ class ReaderViewModel(
         override fun previousChapter() = this@ReaderViewModel.previousChapter()
         override fun nextChapter() = this@ReaderViewModel.nextChapter()
         override fun skipBy(deltaMs: Long) = this@ReaderViewModel.skipByMs(deltaMs)
+        override fun currentHandoff(): BackgroundHandoff? {
+            val book = currentBook() ?: return null
+            val mode = stateMachine.state.value
+            if (mode !is ReaderMode.ReadaloudSynced && mode !is ReaderMode.ListeningOnly) return null
+            syncLiveAudioPositionToStateMachine()
+            val checkpoint = currentCheckpoint() ?: return null
+            return BackgroundHandoff(book, checkpoint, loadedSmilNodes, _chapters.value, preferredSpeed, loadedAudioTracks)
+        }
     }
 
     val readerMode: StateFlow<ReaderMode> = stateMachine.state
@@ -587,6 +598,7 @@ class ReaderViewModel(
                     currentCheckpoint()?.fingerprint()
                 }
                 hasDirtyUserPosition = false
+                audioController.setOnPlaybackRequestedChanged(::onExternalPlaybackRequestedChanged)
 
                 // After openBook: the retry's same-book check reads the state machine.
                 if (resolvedCoverUri == null && !currentBook.coverUrl.isNullOrBlank() && resolveArtwork != null) {
@@ -620,7 +632,7 @@ class ReaderViewModel(
                             _readingAnchor.value = (stateMachine.state.value as? ReaderMode.ReadingOnly)?.activeSentenceId
                             hasDirtyUserPosition = false
                         }
-                    } else if (live.isPlaying) {
+                    } else if (live.isPlaying || audioController.isPlaybackRequested() == true) {
                         stateMachine.onPlay()
                         startPlaybackTicker()
                         promoteToReadingIfNeeded()
@@ -628,6 +640,9 @@ class ReaderViewModel(
                     startPeriodicSync()
                     _sessionLoaded.value = true
                     return@launch
+                }
+                if (audioController.isPlaybackRequested() == true) {
+                    onExternalPlaybackRequestedChanged(true)
                 }
 
                 val genBeforeSync = interactionGeneration
@@ -705,8 +720,8 @@ class ReaderViewModel(
         playbackTickerJob?.cancel()
         playbackTickerJob = null
         syncLiveAudioPositionToStateMachine()
-        audioController.pause()
         stateMachine.onPause()
+        audioController.pause()
         if (hasDirtyUserPosition) {
             persistCurrentCheckpoint()
         }
@@ -804,21 +819,26 @@ class ReaderViewModel(
     }
 
     fun skipByMs(deltaMs: Long) {
-        val currentMs = when (val mode = stateMachine.state.value) {
+        val mode = stateMachine.state.value
+        val modePosMs = when (mode) {
             is ReaderMode.ReadaloudSynced -> mode.audioPositionMs
             is ReaderMode.ListeningOnly -> mode.audioPositionMs
             else -> return
         }
-        val totalMs = when (val mode = stateMachine.state.value) {
+        val totalMs = when (mode) {
             is ReaderMode.ReadaloudSynced -> mode.totalDurationMs
             is ReaderMode.ListeningOnly -> mode.totalDurationMs
-            else -> Long.MAX_VALUE
+            else -> 0L
         }
+        val currentMs = playback.currentPositionMs(owner) ?: modePosMs
+        val tracksTotalMs = loadedAudioTracks.lastOrNull()?.let { it.startOffsetMs + it.durationMs } ?: 0L
+        val upperBound = maxOf(totalMs, tracksTotalMs, currentMs).takeIf { it > 0L } ?: Long.MAX_VALUE
         interactionGeneration++
         hasDirtyUserPosition = true
-        val target = (currentMs + deltaMs).coerceIn(0L, totalMs.coerceAtLeast(0L))
+        val target = (currentMs + deltaMs).coerceIn(0L, upperBound)
         audioController.seekTo(target)
         stateMachine.onAudioPositionChanged(target)
+        syncChapter(stateMachine.state.value)
         persistCurrentCheckpoint()
     }
 
@@ -836,22 +856,34 @@ class ReaderViewModel(
 
     /** Pauses when narration reaches the end of the current chapter; no-op without chapter timing. */
     fun sleepAtEndOfChapter() {
+        syncLiveAudioPositionToStateMachine()
+        syncChapter(stateMachine.state.value)
         val end = currentChapterIndex()?.let { _chapters.value[it]?.endMs } ?: return
         playback.sleepAt(end)
     }
 
     fun cancelSleepTimer() = playback.cancelSleepTimer()
 
+    /** Carries the location inside a sentence even when playback is briefly between highlights. */
+    fun narrationTarget(mode: ReaderMode): NarrationTarget? {
+        if (mode !is ReaderMode.ReadaloudSynced) return null
+        val clip = mode.highlight ?: stateMachine.nearbyNarrationClip(mode.audioPositionMs) ?: return null
+        val progress = when {
+            mode.audioPositionMs >= clip.clipEndMs -> 1f
+            mode.audioPositionMs <= clip.clipBeginMs -> 0f
+            else -> (mode.audioPositionMs - clip.clipBeginMs).toFloat() / (clip.clipEndMs - clip.clipBeginMs)
+        }
+        return NarrationTarget(clip.elementId, progress)
+    }
+
     /**
      * Navigates the reader viewport/page directly to where audio narration is currently reading,
      * without changing, pausing, or seeking the audio playback.
      */
     fun jumpToActiveNarration() {
+        val target = narrationTarget(readerMode.value) ?: return
         setFollowingNarration(true)
-        val elementId = (readerMode.value as? ReaderMode.ReadaloudSynced)?.highlight?.elementId
-        if (elementId != null) {
-            _scrollRequests.tryEmit(ReaderScrollTarget(elementId = elementId, pauseAutoFollow = false))
-        }
+        _scrollRequests.tryEmit(ReaderScrollTarget(target.elementId, narrationProgress = target.progress))
     }
 
     // --- Chapters -----------------------------------------------------------------------------
@@ -879,6 +911,8 @@ class ReaderViewModel(
 
     /** Like a CD player: back to the start of this chapter, or to the previous one if already near its start. */
     fun previousChapter() {
+        syncLiveAudioPositionToStateMachine()
+        syncChapter(stateMachine.state.value)
         val index = currentChapterIndex() ?: return
         val chapter = _chapters.value[index] ?: return
         val position = audioPositionMs()
@@ -889,6 +923,8 @@ class ReaderViewModel(
     }
 
     fun nextChapter() {
+        syncLiveAudioPositionToStateMachine()
+        syncChapter(stateMachine.state.value)
         val index = currentChapterIndex() ?: return
         (index + 1 until _chapters.value.size).firstOrNull(::canStepTo)?.let(::goToChapter)
     }
@@ -1157,6 +1193,12 @@ class ReaderViewModel(
                 initialPositionMs = audioPositionMs() ?: 0L,
                 playbackSpeed = preferredSpeed,
             )
+        } else {
+            when (audioController.isPlaybackRequested()) {
+                true -> onExternalPlaybackRequestedChanged(true)
+                false -> onExternalPlaybackRequestedChanged(false)
+                null -> Unit
+            }
         }
         if (wasStoppedInBackground) {
             wasStoppedInBackground = false
@@ -1181,6 +1223,29 @@ class ReaderViewModel(
                 lastSavedFingerprint = currentCheckpoint()?.fingerprint()
                 hasDirtyUserPosition = false
             }
+        }
+    }
+
+    private fun onExternalPlaybackRequestedChanged(requested: Boolean) {
+        val mode = stateMachine.state.value
+        if (mode !is ReaderMode.ReadaloudSynced && mode !is ReaderMode.ListeningOnly) return
+        if (!audioController.hasLoadedMedia) return
+        if (requested) {
+            if (!isCurrentlyPlaying() || playbackTickerJob?.isActive != true) {
+                interactionGeneration++
+                syncLiveAudioPositionToStateMachine()
+                stateMachine.onPlay()
+                syncChapter(stateMachine.state.value)
+                startPlaybackTicker()
+                promoteToReadingIfNeeded()
+            }
+        } else if (isCurrentlyPlaying()) {
+            interactionGeneration++
+            playbackTickerJob?.cancel()
+            playbackTickerJob = null
+            syncLiveAudioPositionToStateMachine()
+            stateMachine.onPause()
+            persistCurrentCheckpoint()
         }
     }
 
@@ -1299,22 +1364,7 @@ class ReaderViewModel(
         } ?: return null
 
         return when (stateMachine.state.value) {
-            is ReaderMode.ListeningOnly -> {
-                val tracks = loadedAudioTracks
-                val currentPos = base.audioPositionMs
-                val track = tracks.firstOrNull { currentPos >= it.startOffsetMs && currentPos < it.startOffsetMs + it.durationMs }
-                    ?: tracks.firstOrNull()
-                val trackOffsetMs = if (track != null) (currentPos - track.startOffsetMs).coerceAtLeast(0L) else currentPos
-                val trackSec = trackOffsetMs / 1000.0
-                val chapterProg = if (track != null && track.durationMs > 0L) {
-                    (trackOffsetMs.toFloat() / track.durationMs.toFloat()).coerceIn(0f, 1f)
-                } else null
-                base.copy(
-                    readingCfi = track?.audioSrc,
-                    activeSentenceId = String.format(java.util.Locale.US, "t=%.3f", trackSec),
-                    chapterProgression = chapterProg,
-                )
-            }
+            is ReaderMode.ListeningOnly -> BookContentLoader.withAudioTrackLocator(base, loadedAudioTracks)
             is ReaderMode.ReadingOnly, is ReaderMode.ReadaloudSynced -> {
                 val sentence = _sentences.value.firstOrNull { it.elementId == base.activeSentenceId }
                 val targetHref = sentence?.textHref ?: base.readingCfi
@@ -1510,6 +1560,7 @@ class ReaderViewModel(
             endOffset == selection.range.end
 
     override fun onCleared() {
+        audioController.setOnPlaybackRequestedChanged(null)
         periodicSyncJob?.cancel()
         periodicSyncJob = null
         readingSaveJob?.cancel()
@@ -1529,7 +1580,7 @@ class ReaderViewModel(
         playback.detach(
             owner,
             if (canHandOffAudio && book != null && checkpoint != null) {
-                BackgroundHandoff(book, checkpoint, loadedSmilNodes, _chapters.value, preferredSpeed)
+                BackgroundHandoff(book, checkpoint, loadedSmilNodes, _chapters.value, preferredSpeed, loadedAudioTracks)
             } else {
                 null
             },

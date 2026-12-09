@@ -132,6 +132,10 @@ class BookContentLoaderTest {
         val resolvedMs = BookContentLoader.resolveCheckpointAudioPosition(checkpoint, loadedContent)
 
         assertEquals(12_500L + 4_500L, resolvedMs)
+        val remoteLocator = checkpoint.copy(audioPositionMs = 4_500L, totalDurationMs = 0L)
+        assertEquals(17_000L, BookContentLoader.resolveCheckpointAudioPosition(remoteLocator, loadedContent))
+        val savedLocally = checkpoint.copy(audioPositionMs = 17_001L)
+        assertEquals(17_001L, BookContentLoader.resolveCheckpointAudioPosition(savedLocally, loadedContent))
     }
 
     @Test

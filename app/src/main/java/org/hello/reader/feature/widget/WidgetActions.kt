@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.hello.reader.app.HelloApplication
 import org.hello.reader.core.engine.audio.LibraryPlaybackStarter
+import org.hello.reader.core.util.AppLog
 
 /**
  * Glance action callback toggling audio playback when the user taps play/pause on the widget.
@@ -48,15 +49,19 @@ class TogglePlayPauseAction : ActionCallback {
             context = context,
             container = container,
             bookId = book.id,
+            syncTimeoutMs = 1_200L,
         ) ?: return
 
-        withContext(Dispatchers.Main) {
-            container.playbackSession.startFromLibrary(
+        val started = withContext(Dispatchers.Main) {
+            container.playbackSession.startFromLibraryAndAwait(
                 handoff = prepared.handoff,
                 tracks = prepared.tracks,
                 startMs = prepared.startMs,
                 artworkUri = prepared.coverUri?.toString(),
             )
+        }
+        if (!started) {
+            AppLog.w("WidgetActions", "Widget playback start did not become ready for ${book.id}; ready for retry")
         }
     }
 }

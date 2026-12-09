@@ -132,4 +132,33 @@ class BookChaptersTest {
         assertTrue(isChapterHeadingText("IV."))
         assertTrue(isChapterHeadingText("XXI"))
     }
+
+    @Test
+    fun `unattached chapter banner image before timed chapter heading merges into one timed chapter`() {
+        val ch53Title = "53. How to Kill Giants Politely"
+        val ch54Title = "54. Why You Should Not Use a Steak Knife as a Diving Board"
+        val ch55Title = "55. First Dwarven Airborne Division"
+        val chapters = BookChapters.build(
+            paragraphs = listOf(
+                ChapterParagraph("img_53", "OEBPS/text00057.html", "", 0L, 0L, isChapterStart = false, chapterTitle = null),
+                ChapterParagraph("id_58-s0", "OEBPS/text00057.html", ch53Title, 42_334_000L, 42_340_000L, isChapterStart = true, chapterTitle = ch53Title),
+                ChapterParagraph("img_54", "OEBPS/text00058.html", "", 0L, 0L, isChapterStart = false, chapterTitle = null),
+                ChapterParagraph("id_59-s0", "OEBPS/text00058.html", ch54Title, 42_826_000L, 42_834_000L, isChapterStart = true, chapterTitle = ch54Title),
+                ChapterParagraph("id_59-s1", "OEBPS/text00058.html", "Rappelling down.", 42_834_000L, 42_838_000L),
+                ChapterParagraph("img_55", "OEBPS/text00059.html", "", 0L, 0L, isChapterStart = false, chapterTitle = null),
+                ChapterParagraph("id_60-s0", "OEBPS/text00059.html", ch55Title, 43_735_000L, 43_748_000L, isChapterStart = true, chapterTitle = ch55Title),
+            ),
+            tocTitles = mapOf(
+                "OEBPS/text00057.html" to ch53Title,
+                "OEBPS/text00058.html" to ch54Title,
+                "OEBPS/text00059.html" to ch55Title,
+            ),
+            timed = true,
+        )
+        assertEquals(listOf(ch53Title, ch54Title, ch55Title), chapters.chapters.map { it.title })
+        assertEquals(42_826_000L, chapters[1]?.startMs)
+        assertEquals(42_838_000L, chapters[1]?.endMs)
+        assertEquals(1, chapters.indexOfElement("img_54"))
+        assertEquals(1, chapters.indexOfElement("id_59-s0"))
+    }
 }

@@ -671,6 +671,8 @@ class NarrationPlayerService : MediaLibraryService() {
         super.onTaskRemoved(rootIntent)
         val app = application as? HelloApplication
         val container = app?.container
+        val session = container?.playbackSession
+        val shutdownGeneration = session?.currentGeneration()
         serviceScope.launch {
             if (container != null) {
                 val settings = container.readerPreferencesRepository.settings.first()
@@ -678,20 +680,34 @@ class NarrationPlayerService : MediaLibraryService() {
                     return@launch
                 }
             }
+            // If playback was restarted while waiting for settings, do not tear down the new session.
+            if (session != null && shutdownGeneration != null && !session.isGenerationCurrent(shutdownGeneration)) {
+                return@launch
+            }
+            var shouldStopService = true
             try {
-                if (container != null) {
-                    withTimeoutOrNull(1500L) {
-                        container.playbackSession.persistAndStop()
+                if (session != null) {
+                    val completedWithoutSupersede = withTimeoutOrNull(1500L) {
+                        session.persistAndStop(
+                            timeoutMs = 1500L,
+                            expectedGeneration = shutdownGeneration,
+                            onBeforePersist = {
+                                mediaLibrarySession?.player?.pause()
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                            },
+                        )
                     }
+                    shouldStopService = completedWithoutSupersede
+                        ?: (shutdownGeneration == null || session.isGenerationCurrent(shutdownGeneration))
                 }
             } finally {
-                mediaLibrarySession?.run {
-                    player.pause()
-                    player.release()
-                    release()
+                if (shouldStopService &&
+                    (session == null || shutdownGeneration == null || session.isGenerationCurrent(shutdownGeneration))
+                ) {
+                    mediaLibrarySession?.player?.pause()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
                 }
-                mediaLibrarySession = null
-                stopSelf()
             }
         }
     }

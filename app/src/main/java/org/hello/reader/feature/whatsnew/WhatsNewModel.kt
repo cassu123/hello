@@ -38,7 +38,7 @@ object WhatsNewRepository {
             items = listOf(
                 WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_1),
                 WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_2),
-                WhatsNewItem(tag = WhatsNewTag.NEW, textRes = R.string.whats_new_v13_item_3),
+                WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v13_item_3),
                 WhatsNewItem(tag = WhatsNewTag.FIXED, textRes = R.string.whats_new_v13_item_4),
             ),
         ),

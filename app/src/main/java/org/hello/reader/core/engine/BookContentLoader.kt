@@ -2,6 +2,7 @@ package org.hello.reader.core.engine
 
 import android.media.MediaMetadataRetriever
 import java.io.File
+import java.util.Locale
 import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.engine.smil.ChapterParagraph
@@ -202,31 +203,46 @@ object BookContentLoader {
         return null
     }
 
-    /**
-     * Resolves the effective audio playback position in milliseconds from a [SyncCheckpoint].
-     * Handles positions lacking an audio clock (such as Storyteller v2 Readium positions with audioPositionMs == 0)
-     * by resolving [SyncCheckpoint.activeSentenceId] and [SyncCheckpoint.readingCfi] against SMIL overlay nodes.
-     */
+    /** Records the Readium locator for the track containing the absolute playback position. */
+    internal fun withAudioTrackLocator(checkpoint: SyncCheckpoint, tracks: List<AudioTrackItem>): SyncCheckpoint {
+        val track = tracks.lastOrNull { it.startOffsetMs <= checkpoint.audioPositionMs } ?: return checkpoint
+        val offsetMs = checkpoint.audioPositionMs - track.startOffsetMs
+        return checkpoint.copy(
+            readingCfi = track.audioSrc,
+            activeSentenceId = String.format(Locale.US, "t=%.3f", offsetMs / 1000.0),
+            chapterProgression = track.durationMs.takeIf { it > 0L }
+                ?.let { (offsetMs.toFloat() / it).coerceIn(0f, 1f) },
+        )
+    }
+
+    /** Resolves an absolute playback position from an audio clock, track locator, or SMIL location. */
     fun resolveCheckpointAudioPosition(
         checkpoint: SyncCheckpoint?,
         content: LoadedBookContent,
     ): Long {
         if (checkpoint == null) return 0L
         val rawPosMs = checkpoint.audioPositionMs
-        if (rawPosMs > 0L) return rawPosMs
-
         val sentenceId = checkpoint.activeSentenceId
         val cfi = checkpoint.readingCfi
 
         if (sentenceId != null && sentenceId.startsWith("t=")) {
-            val trackSec = sentenceId.removePrefix("t=").toDoubleOrNull() ?: 0.0
+            val trackPosMs = sentenceId.removePrefix("t=").toDoubleOrNull()
+                ?.takeIf { it.isFinite() && it >= 0.0 }
+                ?.let { (it * 1000.0).toLong() }
             val track = if (cfi == null) null else {
                 content.audioTracks.firstOrNull { it.audioSrc == cfi || it.file.path == cfi }
                     ?: content.audioTracks.firstOrNull { it.audioSrc.endsWith("/$cfi") || cfi.endsWith("/" + it.audioSrc) }
                     ?: content.audioTracks.filter { it.file.name == cfi || it.file.name == cfi.substringAfterLast('/') }.singleOrNull()
             }
-            return if (track != null) track.startOffsetMs + (trackSec * 1000.0).toLong() else 0L
+            // Storyteller's v2 locator can carry the track-relative timestamp in audioPositionMs.
+            // A different positive clock was saved as an absolute position and takes precedence.
+            if (track != null && trackPosMs != null && trackPosMs <= Long.MAX_VALUE - track.startOffsetMs &&
+                (rawPosMs <= 0L || (checkpoint.totalDurationMs == 0L && rawPosMs == trackPosMs))
+            ) {
+                return track.startOffsetMs + trackPosMs
+            }
         }
+        if (rawPosMs > 0L) return rawPosMs
 
         if (sentenceId != null && content.smilNodes.isNotEmpty()) {
             val smilEngine = SmilSyncEngine(content.smilNodes)

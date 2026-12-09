@@ -122,10 +122,14 @@ class BookChapters private constructor(
                 val startsNewFile = paragraph.textHref != lastHref && (
                     groups.isEmpty() || tocTitles.isEmpty() || titleFor(paragraph.textHref) != null
                     )
+                val currentGroupTitle = groups.lastOrNull()?.let { (groupHref, items) ->
+                    items.firstOrNull()?.chapterTitle ?: titleFor(groupHref)
+                }
                 val startsIntraDocChapter = paragraph.textHref == lastHref &&
                     groups.isNotEmpty() &&
                     paragraph.isChapterStart &&
-                    !paragraph.chapterTitle.isNullOrBlank()
+                    !paragraph.chapterTitle.isNullOrBlank() &&
+                    !paragraph.chapterTitle.trim().equals(currentGroupTitle?.trim(), ignoreCase = true)
                 if (startsNewFile || startsIntraDocChapter) {
                     groups += paragraph.textHref to mutableListOf(paragraph)
                 } else {

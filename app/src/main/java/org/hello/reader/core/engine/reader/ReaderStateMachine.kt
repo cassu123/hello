@@ -315,8 +315,8 @@ class ReaderStateMachine(
             is ReaderMode.ReadingOnly -> {
                 if (current.book.mediaType == BookMediaType.READALOUD) {
                     val totalMs = (current.book.durationSeconds * 1_000L).takeIf { it > 0L }
-            ?: smilSyncEngine.maxClipEndMs()
-            ?: 0L
+                        ?: smilSyncEngine.maxClipEndMs()
+                        ?: 0L
                     _state.value = ReaderMode.ReadaloudSynced(
                         book = current.book,
                         playbackState = SyncedPlaybackState.PLAYING,
@@ -348,6 +348,10 @@ class ReaderStateMachine(
             else -> Unit
         }
     }
+
+    /** The SMIL clip to track during a short pause between highlights. */
+    fun nearbyNarrationClip(positionMs: Long): HighlightEvent? =
+        smilSyncEngine.lookupNearbyHighlight(positionMs)
 
     private fun narrationFor(elementId: String, textHref: String? = null): SmilParNode? =
         smilSyncEngine.lookupTimeRange(elementId, textHref) ?: narrationFallback(elementId)

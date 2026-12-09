@@ -38,6 +38,7 @@ object LibraryPlaybackStarter {
         container: AppContainer,
         bookId: String,
         callingPackage: String? = null,
+        syncTimeoutMs: Long = 3000L,
     ): PreparedLibraryPlayback? = withContext(Dispatchers.IO) {
         val books = container.bookRepository.observeLibrary().first()
         val book = books.find { it.id == bookId }
@@ -74,17 +75,29 @@ object LibraryPlaybackStarter {
         if (content.audioTracks.isEmpty()) return@withContext null
 
         val localCheckpoint = container.database.syncCheckpointDao().getCheckpoint(bookId, book.serverId, book.userId)?.toDomain()
-        val remoteCheckpoint = withTimeoutOrNull(3000L) {
-            try {
-                container.bookRepository.syncBookPosition(bookId).getOrNull()
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                null
+        val remoteCheckpoint = if (syncTimeoutMs > 0L) {
+            withTimeoutOrNull(syncTimeoutMs) {
+                try {
+                    container.bookRepository.syncBookPosition(bookId).getOrNull()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
             }
+        } else {
+            null
         }
         val effectiveCheckpoint = remoteCheckpoint ?: localCheckpoint
         val startPosMs = BookContentLoader.resolveCheckpointAudioPosition(effectiveCheckpoint, content)
+        val tracksTotalMs = content.audioTracks.lastOrNull()?.let { it.startOffsetMs + it.durationMs } ?: 0L
+        val smilMaxMs = content.smilNodes.maxOfOrNull { it.clipEndMs } ?: 0L
+        val resolvedTotalMs = maxOf(
+            effectiveCheckpoint?.totalDurationMs ?: 0L,
+            book.durationSeconds * 1000L,
+            tracksTotalMs,
+            smilMaxMs,
+        )
 
         val rawCoverUri = MediaLibraryTreeBuilder.ensureCoverCached(context, book.id, book.coverUrl)
         val coverUri = rawCoverUri?.takeIf { CoverUriPolicy.isAllowed(it, context) }
@@ -97,7 +110,7 @@ object LibraryPlaybackStarter {
 
         val (initialIndex, initialLocalPos) = resolveTrackPosition(startPosMs, content.audioTracks)
 
-        val finalCheckpoint = effectiveCheckpoint ?: SyncCheckpoint(
+        val finalCheckpoint = (effectiveCheckpoint ?: SyncCheckpoint(
             bookId = book.id,
             serverId = book.serverId,
             userId = book.userId,
@@ -105,12 +118,14 @@ object LibraryPlaybackStarter {
             chapterIndex = 0,
             chapterTitle = content.chapters[0]?.title,
             audioPositionMs = startPosMs,
-            totalDurationMs = book.durationSeconds * 1000L,
+            totalDurationMs = resolvedTotalMs,
             progressPercent = 0f,
             activeSentenceId = content.smilNodes.firstOrNull()?.fragmentId,
             updatedAt = System.currentTimeMillis(),
             isDirty = false,
-        )
+        )).let { cp ->
+            if (resolvedTotalMs > cp.totalDurationMs) cp.copy(totalDurationMs = resolvedTotalMs) else cp
+        }
 
         val settings = container.readerPreferencesRepository.settings.first()
         val speed = settings.playbackSpeed
@@ -121,6 +136,7 @@ object LibraryPlaybackStarter {
             smilNodes = content.smilNodes,
             chapters = content.chapters,
             speed = speed,
+            audioTracks = content.audioTracks,
         )
 
         val mediaItems = content.audioTracks.mapIndexed { idx, track ->

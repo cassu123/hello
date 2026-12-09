@@ -106,7 +106,6 @@ import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.model.AnnotationType
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookAnnotation
-import org.hello.reader.core.model.AudioProgressScope
 import org.hello.reader.core.model.BookMediaType
 import org.hello.reader.core.model.ComicReadingMode
 import org.hello.reader.core.model.DownloadStatus
@@ -285,7 +284,7 @@ private fun ReaderContent(
     var pagesSinceRefresh by rememberSaveable { mutableIntStateOf(0) }
     var currentPageHasImage by remember { mutableStateOf(false) }
     var flashPhase by remember { mutableStateOf<FullRefreshPhase?>(null) }
-    var isActiveElementVisible by remember { mutableStateOf(true) }
+    var narrationVisibility by remember { mutableStateOf(NarrationVisibility.UNRESOLVED) }
     var spreadGutter by remember { mutableStateOf<Dp?>(null) }
 
     val context = LocalContext.current
@@ -361,6 +360,12 @@ private fun ReaderContent(
         is ReaderMode.ReadaloudSynced -> m.highlight?.elementId
         else -> null
     }
+    val narrationTarget = viewModel.narrationTarget(mode)
+    val showJumpToAudio = shouldShowJumpToAudio(
+        hasNarrationTarget = narrationTarget != null,
+        visibility = narrationVisibility,
+        showDuringAutoScroll = chromeVisible || settings.alwaysShowBackToReadingPosition,
+    )
     val currentChapter = when (val m = mode) {
         is ReaderMode.ReadaloudSynced -> m.chapterIndex
         is ReaderMode.ReadingOnly -> m.chapterIndex
@@ -582,19 +587,10 @@ private fun ReaderContent(
             twoPageViewMode = settings.twoPageViewMode,
             resumedElementId = resumedElementId,
             onClearResumeHighlight = viewModel::clearResumeHighlight,
-            onActiveElementVisible = { isActiveElementVisible = it },
+            onNarrationVisibilityChanged = { narrationVisibility = it },
             onSpreadGutterChanged = { spreadGutter = it },
             isFollowingNarration = isFollowingNarration,
             onFollowingNarrationChanged = viewModel::setFollowingNarration,
-            narrationProgress = {
-                val m = mode as? ReaderMode.ReadaloudSynced
-                val h = m?.highlight
-                if (h != null && h.clipEndMs > h.clipBeginMs) {
-                    ((m.audioPositionMs - h.clipBeginMs).toFloat() / (h.clipEndMs - h.clipBeginMs).toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-            },
             fontFamilyName = settings.fontFamily.name,
             customFontUri = settings.customFontUri,
             pageProgressionDirection = pageProgressionDirection,
@@ -602,6 +598,7 @@ private fun ReaderContent(
             comicReadingMode = settings.comicReadingMode,
             chromeVisible = chromeVisible,
             isComicBook = isComicBook,
+            narrationTarget = narrationTarget,
             modifier = canvasModifier,
         )
     }
@@ -701,11 +698,8 @@ private fun ReaderContent(
                             topContent = {
                                 Box(Modifier.fillMaxSize()) {
                                     renderCanvas(Modifier.fillMaxSize(), activeElementId)
-                                    val isPagedAwayFromNarration = mode is ReaderMode.ReadaloudSynced && activeElementId != null && !isActiveElementVisible
-                                    val showTabletopPill = (chromeVisible || !isFollowingNarration || settings.alwaysShowBackToReadingPosition) &&
-                                        isPagedAwayFromNarration
                                     if (settings.eInkOptimized) {
-                                        if (showTabletopPill) {
+                                        if (showJumpToAudio) {
                                             BackToReadingPill(
                                                 onClick = viewModel::jumpToActiveNarration,
                                                 modifier = Modifier
@@ -715,7 +709,7 @@ private fun ReaderContent(
                                         }
                                     } else {
                                         AnimatedVisibility(
-                                            visible = showTabletopPill,
+                                            visible = showJumpToAudio,
                                             enter = fadeIn() + slideInVertically { it },
                                             exit = fadeOut() + slideOutVertically { it },
                                             modifier = Modifier.align(Alignment.BottomCenter),
@@ -800,10 +794,7 @@ private fun ReaderContent(
             QuietProgressLine(status.progress, Modifier.align(Alignment.BottomStart))
         }
 
-        val showFloatingPill = !chromeVisible && !isAudioOnly && !foldableInfo.isTabletop &&
-            (!isFollowingNarration || settings.alwaysShowBackToReadingPosition) &&
-            mode is ReaderMode.ReadaloudSynced &&
-            activeElementId != null && !isActiveElementVisible
+        val showFloatingPill = !chromeVisible && !isAudioOnly && !foldableInfo.isTabletop && showJumpToAudio
 
         // Measured from the same bottom as the footer's tap band, which hidden bars don't move, so the
         // band never takes the pill's taps.
@@ -880,9 +871,8 @@ private fun ReaderContent(
                     modifier = Modifier.navigationBarsPadding(),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    val showChromePill = m is ReaderMode.ReadaloudSynced && activeElementId != null && !isActiveElementVisible
                     if (settings.eInkOptimized) {
-                        if (showChromePill) {
+                        if (showJumpToAudio) {
                             BackToReadingPill(
                                 onClick = viewModel::jumpToActiveNarration,
                                 modifier = Modifier.padding(bottom = Spacing.S),
@@ -890,7 +880,7 @@ private fun ReaderContent(
                         }
                     } else {
                         AnimatedVisibility(
-                            visible = showChromePill,
+                            visible = showJumpToAudio,
                             enter = fadeIn() + slideInVertically { it },
                             exit = fadeOut() + slideOutVertically { it },
                         ) {
@@ -1083,7 +1073,6 @@ private fun audioControlsFor(
         is ReaderMode.ListeningOnly -> AudioSnapshot(mode.isPlaying, mode.audioPositionMs, mode.totalDurationMs, mode.playbackSpeed)
         else -> return null
     }
-    val chapterBounds = chapterAudioBounds(chapters, mode)
     val skipLengths = PlaybackSkipLengths.from(settings)
     return AudioControls(
         isPlaying = playing,
@@ -1101,39 +1090,11 @@ private fun audioControlsFor(
         onCancelSleepTimer = viewModel::cancelSleepTimer,
         chapterTicks = chapters.tickFractions(duration),
         chapterRemainingMs = chapterRemainingMs(chapters, mode),
-        chapterStartMs = chapterBounds?.first,
-        chapterEndMs = chapterBounds?.last,
-        audioProgressScope = settings.audioProgressScope,
-        onToggleAudioProgressScope = {
-            viewModel.updateSettings {
-                it.copy(
-                    audioProgressScope = if (it.audioProgressScope == AudioProgressScope.CHAPTER) {
-                        AudioProgressScope.BOOK
-                    } else {
-                        AudioProgressScope.CHAPTER
-                    },
-                )
-            }
-        },
         onPreviousChapter = if (chapters.hasTiming && chapters.isNavigable) viewModel::previousChapter else null,
         onNextChapter = if (chapters.hasTiming && chapters.isNavigable) viewModel::nextChapter else null,
         sleepAtChapterEnd = sleepAtChapterEnd,
         onSleepAtChapterEnd = if (chapters.hasTiming) viewModel::sleepAtEndOfChapter else null,
     )
-}
-
-/** Timed bounds (`startMs..endMs`) of the chapter containing [mode]'s audio position, or null. */
-internal fun chapterAudioBounds(chapters: BookChapters, mode: ReaderMode): LongRange? {
-    val position = when (mode) {
-        is ReaderMode.ReadaloudSynced -> mode.audioPositionMs
-        is ReaderMode.ListeningOnly -> mode.audioPositionMs
-        else -> return null
-    }
-    val index = chapters.indexAt(position) ?: return null
-    val start = chapters[index]?.startMs ?: return null
-    val end = chapters.nextTimed(index)?.startMs ?: chapters[index]?.endMs ?: return null
-    if (end <= start) return null
-    return start..end
 }
 
 /** Narration left before the next chapter starts (or the current one's last sentence ends). */
@@ -1504,6 +1465,17 @@ internal fun TabletopSplitLayout(
             }
         }
     }
+}
+
+internal fun shouldShowJumpToAudio(
+    hasNarrationTarget: Boolean,
+    visibility: NarrationVisibility,
+    showDuringAutoScroll: Boolean,
+): Boolean = hasNarrationTarget && when (visibility) {
+    NarrationVisibility.OFF_SCREEN -> true
+    // A jump needs a resolved viewport target, including while a spread is being restored.
+    NarrationVisibility.UNRESOLVED, NarrationVisibility.VISIBLE -> false
+    NarrationVisibility.AUTO_SCROLLING -> showDuringAutoScroll
 }
 
 @Composable

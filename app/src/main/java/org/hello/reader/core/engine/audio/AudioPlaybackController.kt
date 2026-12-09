@@ -12,6 +12,10 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import com.google.common.util.concurrent.ListenableFuture
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.util.AppLog
 
@@ -78,6 +82,15 @@ interface AudioPlaybackController {
     /** Stops playback and unloads the media, keeping the session connection for the next book. */
     fun stop()
     fun release()
+
+    /** Suspends until the underlying player session is connected and pending setup/play commands have run. */
+    suspend fun awaitReady(timeoutMs: Long = 5_000L): Boolean = true
+
+    /**
+     * Registers a listener invoked when the player's playback-requested state (`playWhenReady`)
+     * changes, including external toggles from the notification, lock screen, or headset.
+     */
+    fun setOnPlaybackRequestedChanged(listener: ((Boolean) -> Unit)?) {}
 }
 
 /**
@@ -89,9 +102,12 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
     private val appContext = context.applicationContext
     private var controllerFuture: ListenableFuture<MediaController>? = null
     private var controller: MediaController? = null
+    private var connectionDeferred: CompletableDeferred<Boolean>? = null
     private var pendingSetup: (() -> Unit)? = null
+    private var pendingSeekMs: Long? = null
     private var pendingPlay: Boolean = false
     private var activeTracks: List<AudioTrackItem> = emptyList()
+    private var playbackRequestedListener: ((Boolean) -> Unit)? = null
 
     override var hasLoadedMedia: Boolean = false
         private set
@@ -100,16 +116,69 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
         connectSession()
     }
 
+    private fun connectedController(): MediaController? {
+        val current = controller ?: return null
+        if (!current.isConnected) {
+            controller = null
+            controllerFuture = null
+            return null
+        }
+        return current
+    }
+
+    private fun clearPendingCommands() {
+        pendingSetup = null
+        pendingSeekMs = null
+        pendingPlay = false
+    }
+
+    private fun clearLoadedAndPending() {
+        hasLoadedMedia = false
+        activeTracks = emptyList()
+        clearPendingCommands()
+    }
+
     private fun connectSession() {
+        if (connectedController() != null || controllerFuture != null) return
+        connectionDeferred?.takeIf { !it.isCompleted }?.complete(false)
+        val deferred = CompletableDeferred<Boolean>().also { connectionDeferred = it }
         runCatching {
             val token = SessionToken(appContext, ComponentName(appContext, NarrationPlayerService::class.java))
-            val future = MediaController.Builder(appContext, token).buildAsync()
+            val future = MediaController.Builder(appContext, token)
+                .setListener(object : MediaController.Listener {
+                    override fun onDisconnected(controller: MediaController) {
+                        if (this@Media3AudioPlaybackController.controller === controller) {
+                            this@Media3AudioPlaybackController.controller = null
+                            this@Media3AudioPlaybackController.controllerFuture = null
+                            clearLoadedAndPending()
+                            connectionDeferred?.complete(false)
+                            connectionDeferred = null
+                        }
+                    }
+                })
+                .buildAsync()
             controllerFuture = future
             future.addListener(
                 {
+                    if (controllerFuture !== future) {
+                        deferred.complete(false)
+                        return@addListener
+                    }
                     runCatching {
-                        controller = future.get().also { c ->
+                        val built = future.get()
+                        if (!built.isConnected) {
+                            controller = null
+                            controllerFuture = null
+                            clearLoadedAndPending()
+                            deferred.complete(false)
+                            return@runCatching
+                        }
+                        controller = built.also { c ->
                             c.addListener(object : androidx.media3.common.Player.Listener {
+                                override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                                    playbackRequestedListener?.invoke(playWhenReady)
+                                }
+
                                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                                     AppLog.e(TAG_AUDIO_CONTROLLER, "Player error ${error.errorCodeName}", error)
                                     org.hello.reader.core.error.PlaybackErrors.report(
@@ -120,11 +189,24 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
                         }
                         pendingSetup?.invoke()
                         pendingSetup = null
+                        pendingSeekMs?.let { seekPos ->
+                            pendingSeekMs = null
+                            val (idx, local) = resolveTrackPosition(seekPos)
+                            controller?.seekTo(idx, local)
+                        }
                         if (pendingPlay) {
                             pendingPlay = false
                             controller?.play()
                         }
+                        if (hasLoadedMedia && built.playWhenReady) {
+                            playbackRequestedListener?.invoke(true)
+                        }
+                        deferred.complete(true)
                     }.onFailure {
+                        controller = null
+                        controllerFuture = null
+                        clearLoadedAndPending()
+                        deferred.complete(false)
                         AppLog.e(TAG_AUDIO_CONTROLLER, "MediaController setup/play failed", it)
                         org.hello.reader.core.error.PlaybackErrors.report(org.hello.reader.core.error.AppError.Playback.StartFailed)
                     }
@@ -132,9 +214,35 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
                 ContextCompat.getMainExecutor(appContext),
             )
         }.onFailure {
+            controllerFuture = null
+            clearLoadedAndPending()
+            deferred.complete(false)
             AppLog.e(TAG_AUDIO_CONTROLLER, "Failed to connect to NarrationPlayerService", it)
             org.hello.reader.core.error.PlaybackErrors.report(org.hello.reader.core.error.AppError.Playback.StartFailed)
         }
+    }
+
+    override suspend fun awaitReady(timeoutMs: Long): Boolean = withContext(Dispatchers.Main) {
+        if (connectedController() != null) return@withContext true
+        connectSession()
+        val deferred = connectionDeferred ?: return@withContext connectedController() != null
+        val ready = withTimeoutOrNull(timeoutMs) { deferred.await() }
+        if (ready == true && connectedController() != null) {
+            return@withContext true
+        }
+        // Clean up failed or timed-out pending start state so late completions cannot start
+        // playback unexpectedly and subsequent retries open a fresh connection cleanly.
+        clearLoadedAndPending()
+        val staleFuture = controllerFuture
+        controllerFuture = null
+        if (connectionDeferred === deferred) {
+            connectionDeferred = null
+        }
+        if (!deferred.isCompleted) {
+            deferred.complete(false)
+        }
+        staleFuture?.let { MediaController.releaseFuture(it) }
+        false
     }
 
     override fun adoptTracks(tracks: List<AudioTrackItem>) {
@@ -160,8 +268,9 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
         }
         hasLoadedMedia = true
         activeTracks = validTracks
+        pendingSeekMs = null
         val setupBlock: () -> Unit = {
-            controller?.let { player ->
+            connectedController()?.let { player ->
                 val metadata = MediaMetadata.Builder()
                     .setTitle(title)
                     .setArtist(artist)
@@ -188,10 +297,11 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
                 player.prepare()
             }
         }
-        if (controller != null) {
+        if (connectedController() != null) {
             setupBlock()
         } else {
             pendingSetup = setupBlock
+            connectSession()
         }
     }
 
@@ -246,37 +356,43 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
 
     override fun play() {
         if (!hasLoadedMedia) return
-        val c = controller
+        val c = connectedController()
         if (c != null) {
             c.play()
         } else {
             pendingPlay = true
+            connectSession()
         }
     }
 
     override fun pause() {
         pendingPlay = false
         if (!hasLoadedMedia) return
-        controller?.pause()
+        connectedController()?.pause()
     }
 
     override fun seekTo(positionMs: Long) {
         if (!hasLoadedMedia) return
-        val player = controller ?: return
+        val player = connectedController()
+        if (player == null) {
+            pendingSeekMs = positionMs
+            connectSession()
+            return
+        }
         val (index, localPos) = resolveTrackPosition(positionMs)
         player.seekTo(index, localPos)
     }
 
     override fun setSpeed(speed: Float) {
-        controller?.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 3.5f), 1.0f)
+        connectedController()?.playbackParameters = PlaybackParameters(speed.coerceIn(0.5f, 3.5f), 1.0f)
     }
 
     override fun setVolume(volume: Float) {
-        controller?.volume = volume.coerceIn(0f, 1f)
+        connectedController()?.volume = volume.coerceIn(0f, 1f)
     }
 
     override fun currentPositionMs(): Long? {
-        val player = controller ?: return null
+        val player = connectedController() ?: return null
         if (!hasLoadedMedia || player.currentMediaItem == null) return null
         val localPos = player.currentPosition.coerceAtLeast(0L)
         val tracks = activeTracks
@@ -286,15 +402,19 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
         return track.startOffsetMs + localPos
     }
 
-    override fun currentMediaId(): String? = controller?.currentMediaItem?.mediaId
+    override fun currentMediaId(): String? = connectedController()?.currentMediaItem?.mediaId
 
     override fun isPlaybackRequested(): Boolean? {
         if (!hasLoadedMedia) return null
-        return controller?.playWhenReady ?: if (pendingPlay) true else null
+        return connectedController()?.playWhenReady ?: if (pendingPlay) true else null
+    }
+
+    override fun setOnPlaybackRequestedChanged(listener: ((Boolean) -> Unit)?) {
+        playbackRequestedListener = listener
     }
 
     override fun updateArtwork(artworkUri: Uri, expectedBookId: String?) {
-        val player = controller ?: return
+        val player = connectedController() ?: return
         if (expectedBookId != null) {
             val currentId = player.currentMediaItem?.mediaId
             val expectedPrefix = PlaybackSession.mediaIdPrefix(expectedBookId)
@@ -318,21 +438,18 @@ class Media3AudioPlaybackController(context: Context) : AudioPlaybackController 
     }
 
     override fun stop() {
-        hasLoadedMedia = false
-        pendingPlay = false
-        activeTracks = emptyList()
-        pendingSetup = null
-        controller?.run {
+        clearLoadedAndPending()
+        connectedController()?.run {
             stop()
             clearMediaItems()
         }
     }
 
     override fun release() {
-        hasLoadedMedia = false
-        pendingPlay = false
-        activeTracks = emptyList()
-        pendingSetup = null
+        playbackRequestedListener = null
+        clearLoadedAndPending()
+        connectionDeferred?.complete(false)
+        connectionDeferred = null
         controllerFuture?.let { MediaController.releaseFuture(it) }
         controllerFuture = null
         controller = null

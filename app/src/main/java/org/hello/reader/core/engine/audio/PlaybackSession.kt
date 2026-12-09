@@ -1,5 +1,6 @@
 package org.hello.reader.core.engine.audio
 
+import org.hello.reader.core.engine.BookContentLoader
 import org.hello.reader.core.engine.smil.AudioTrackItem
 import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.engine.smil.SmilParNode
@@ -44,6 +45,7 @@ data class BackgroundHandoff(
     val smilNodes: List<SmilParNode>,
     val chapters: BookChapters,
     val speed: Float,
+    val audioTracks: List<AudioTrackItem> = emptyList(),
 )
 
 /** The reader that is currently driving playback. */
@@ -54,6 +56,8 @@ interface PlaybackOwner {
     fun previousChapter() {}
     fun nextChapter() {}
     fun skipBy(deltaMs: Long) {}
+    /** Snapshot of the open reader's current handoff for task-removal persistence. */
+    fun currentHandoff(): BackgroundHandoff? = null
 }
 
 /**
@@ -85,6 +89,12 @@ class PlaybackSession(
     private var background: Background? = null
     private var tickerJob: Job? = null
     private var lastHandoffTemplate: BackgroundHandoff? = null
+    @Volatile
+    private var sessionGeneration: Long = 0L
+
+    fun currentGeneration(): Long = sessionGeneration
+
+    fun isGenerationCurrent(generation: Long): Boolean = sessionGeneration == generation
 
     /**
      * Starts playback from an external client (Android Auto, media browser, widget) with no active reader.
@@ -96,6 +106,7 @@ class PlaybackSession(
         startMs: Long,
         artworkUri: String? = null,
     ) {
+        sessionGeneration++
         owner?.pauseFromSession()
         // The player still holds the previous book here, so its live position is accurate.
         saveReplacedBackground(handoff.book, refreshFromPlayer = true)
@@ -118,6 +129,35 @@ class PlaybackSession(
     }
 
     /**
+     * Starts library playback and suspends until the media controller connects and applies setup/play.
+     * On failure or timeout, rolls back the uncommitted start state so a later tap retries cleanly.
+     */
+    suspend fun startFromLibraryAndAwait(
+        handoff: BackgroundHandoff,
+        tracks: List<AudioTrackItem>,
+        startMs: Long,
+        artworkUri: String? = null,
+        timeoutMs: Long = 5_000L,
+    ): Boolean {
+        startFromLibrary(handoff, tracks, startMs, artworkUri)
+        val requestGeneration = sessionGeneration
+        val ready = controller.awaitReady(timeoutMs)
+        if (!ready) {
+            if (sessionGeneration == requestGeneration) {
+                stopTicker()
+                background = null
+                loadedBook = null
+                awaitingMediaSwitchSince = null
+                _nowPlaying.value = null
+                lastHandoffTemplate = null
+                controller.stop()
+            }
+            return false
+        }
+        return sessionGeneration == requestGeneration
+    }
+
+    /**
      * Adopts playback when Media3 has already set media items directly on ExoPlayer (e.g. from
      * [NarrationPlayerService.onSetMediaItems] or [NarrationPlayerService.onPlaybackResumption]).
      * Pauses any active reader, adopts the tracks in the controller, and starts background tracking
@@ -128,6 +168,7 @@ class PlaybackSession(
         tracks: List<AudioTrackItem>,
         startMs: Long,
     ) {
+        sessionGeneration++
         owner?.pauseFromSession()
         // Media3 may already hold the new items, so keep the last ticked position for the old book.
         saveReplacedBackground(handoff.book, refreshFromPlayer = false)
@@ -171,6 +212,7 @@ class PlaybackSession(
         var positionMs: Long,
         var wasPlaying: Boolean,
         var lastSavedAt: Long,
+        var lastSavedPositionMs: Long,
     )
 
     // --- Reader side ----------------------------------------------------------------------------
@@ -180,11 +222,17 @@ class PlaybackSession(
      * audio is still loaded (the reader must not reload it); otherwise stops whatever else was playing.
      */
     fun attach(book: Book, newOwner: PlaybackOwner): LivePlayback? {
+        sessionGeneration++
         owner = newOwner
         val previous = background
+        val sameBookLoaded = loadedBook?.sameCopyAs(book) == true && controller.hasLoadedMedia
+        if (sameBookLoaded && previous != null && controller.isPlaybackRequested() == false) {
+            // The reader can reopen before the ticker observes a pause from the notification.
+            tick(previous)
+        }
         stopTicker()
         background = null
-        if (loadedBook?.sameCopyAs(book) == true && controller.hasLoadedMedia) {
+        if (sameBookLoaded) {
             val playerReady = canReadPlayer(book)
             return LivePlayback(
                 positionMs = (if (playerReady) controller.currentPositionMs() else null) ?: previous?.positionMs,
@@ -244,37 +292,32 @@ class PlaybackSession(
     }
 
     /**
-     * Synchronously snapshots the current checkpoint (whether actively playing in [background] or
-     * paused with [lastHandoffTemplate]), stops playback without launching a duplicate background
-     * save, and returns the checkpoint so the caller can persist it after releasing the player.
+     * Synchronously snapshots the current checkpoint (whether actively playing in [background],
+     * driven by an open reader with [loadedBook], or paused with [lastHandoffTemplate]), stops
+     * playback without detaching an open reader, and returns the checkpoint so the caller can
+     * persist it after releasing the player.
      */
-    fun snapshotAndStop(): SyncCheckpoint? {
+    fun snapshotAndStop(expectedGeneration: Long? = null): SyncCheckpoint? {
+        if (expectedGeneration != null && expectedGeneration != sessionGeneration) return null
         val bg = background
-        val handoff = bg?.handoff ?: lastHandoffTemplate
+        val hasSessionState = (bg != null || loadedBook != null || lastHandoffTemplate != null)
+        if (!hasSessionState) return null
+        val handoff = bg?.handoff ?: owner?.currentHandoff() ?: lastHandoffTemplate
         val cp = if (handoff != null) {
             val position = livePositionMs() ?: bg?.positionMs ?: handoff.checkpoint.audioPositionMs
             val engine = bg?.engine ?: SmilSyncEngine(handoff.smilNodes)
-            val template = handoff.checkpoint
-            val total = template.totalDurationMs
-            val chapterIndex = handoff.chapters.indexAt(position)
-            template.copy(
-                audioPositionMs = position,
-                progressPercent = if (total > 0L) (position * 100f / total).coerceIn(0f, 100f) else template.progressPercent,
-                activeSentenceId = engine.lookupSmilNode(position)?.fragmentId ?: template.activeSentenceId,
-                chapterIndex = chapterIndex ?: template.chapterIndex,
-                chapterTitle = chapterIndex?.let { handoff.chapters[it]?.title } ?: template.chapterTitle,
-                updatedAt = clock(),
-                isDirty = true,
-            )
+            checkpointAt(handoff, engine, position)
         } else {
             null
         }
+        owner?.pauseFromSession()
         stopTicker()
         background = null
         controller.stop()
         loadedBook = null
         awaitingMediaSwitchSince = null
         _nowPlaying.value = null
+        lastHandoffTemplate = null
         cancelSleepTimer()
         return cp
     }
@@ -296,25 +339,45 @@ class PlaybackSession(
     /**
      * Persists the current background position immediately (suspending until saveCheckpoint finishes
      * or timeout) and stops playback. Used when the task is removed from Recents.
+     *
+     * Returns `true` when shutdown completed without a newer playback session starting while the
+     * checkpoint write was suspended.
      */
-    suspend fun persistAndStop(timeoutMs: Long = 1500L) {
-        val cp = snapshotAndStop()
+    suspend fun persistAndStop(
+        timeoutMs: Long = 1500L,
+        expectedGeneration: Long? = null,
+        onBeforePersist: (() -> Unit)? = null,
+        onStillCurrentAfterPersist: (() -> Unit)? = null,
+    ): Boolean {
+        val generation = expectedGeneration ?: sessionGeneration
+        if (generation != sessionGeneration) return false
+        val cp = snapshotAndStop(expectedGeneration = generation)
+        onBeforePersist?.invoke()
         if (cp != null) {
             persistCheckpoint(cp, timeoutMs)
         }
+        val stillCurrent = (generation == sessionGeneration)
+        if (stillCurrent) {
+            onStillCurrentAfterPersist?.invoke()
+        }
+        return stillCurrent
     }
 
     // --- Mini player ----------------------------------------------------------------------------
 
-    fun hasActivePlayback(): Boolean = (owner != null || background != null)
+    fun hasActivePlayback(): Boolean =
+        background != null ||
+            (owner != null && ((loadedBook != null && controller.hasLoadedMedia) || _nowPlaying.value != null))
 
     fun togglePlayPause() {
         val current = owner
         if (current != null) {
+            sessionGeneration++
             current.togglePlayPause()
             return
         }
         val bg = background ?: return
+        sessionGeneration++
         if (controller.isPlaybackRequested() == true) controller.pause() else controller.play()
         tick(bg)
     }
@@ -327,8 +390,10 @@ class PlaybackSession(
         }
         val bg = background
         if (bg != null) {
-            val total = bg.handoff.checkpoint.totalDurationMs.takeIf { it > 0L } ?: Long.MAX_VALUE
-            val target = (bg.positionMs + deltaMs).coerceIn(0L, total)
+            val currentPos = livePositionMs() ?: bg.positionMs
+            val knownTotal = bg.handoff.checkpoint.totalDurationMs
+            val upperBound = if (knownTotal > 0L) maxOf(knownTotal, currentPos) else Long.MAX_VALUE
+            val target = (currentPos + deltaMs).coerceIn(0L, upperBound)
             controller.seekTo(target)
             bg.positionMs = target
             tick(bg)
@@ -346,11 +411,12 @@ class PlaybackSession(
         }
         val bg = background
         if (bg != null && bg.handoff.chapters.hasTiming) {
-            val currentIndex = bg.handoff.chapters.indexAt(bg.positionMs) ?: 0
+            val currentPos = livePositionMs() ?: bg.positionMs
+            val currentIndex = bg.handoff.chapters.indexAt(currentPos) ?: 0
             val currentChapter = bg.handoff.chapters[currentIndex]
             val startMs = currentChapter?.startMs ?: 0L
             val previous = bg.handoff.chapters.previousTimed(currentIndex)
-            val restart = bg.positionMs - startMs > 3_000L || previous == null
+            val restart = currentPos - startMs > 3_000L || previous == null
             val targetMs = if (restart) startMs else previous?.startMs ?: startMs
             controller.seekTo(targetMs)
             bg.positionMs = targetMs
@@ -369,7 +435,8 @@ class PlaybackSession(
         }
         val bg = background
         if (bg != null && bg.handoff.chapters.hasTiming) {
-            val currentIndex = bg.handoff.chapters.indexAt(bg.positionMs) ?: 0
+            val currentPos = livePositionMs() ?: bg.positionMs
+            val currentIndex = bg.handoff.chapters.indexAt(currentPos) ?: 0
             val nextChapter = bg.handoff.chapters.nextTimed(currentIndex)
             if (nextChapter?.startMs != null) {
                 val targetMs = nextChapter.startMs
@@ -414,12 +481,14 @@ class PlaybackSession(
         startPositionMs: Long? = null,
     ) {
         stopTicker()
+        val initialPosition = startPositionMs ?: handoff.checkpoint.audioPositionMs
         val bg = Background(
             handoff = handoff,
             engine = SmilSyncEngine(handoff.smilNodes),
-            positionMs = startPositionMs ?: handoff.checkpoint.audioPositionMs,
+            positionMs = initialPosition,
             wasPlaying = canReadPlayer(handoff.book) && controller.isPlaybackRequested() == true,
             lastSavedAt = clock(),
+            lastSavedPositionMs = initialPosition,
         )
         background = bg
         tick(bg)
@@ -448,8 +517,11 @@ class PlaybackSession(
         }
         publishNowPlaying(bg, playing)
         val now = clock()
-        if (playing != bg.wasPlaying || (playing && now - bg.lastSavedAt >= SAVE_INTERVAL_MS)) {
+        if (playing != bg.wasPlaying || (!playing && bg.positionMs != bg.lastSavedPositionMs) ||
+            (playing && now - bg.lastSavedAt >= SAVE_INTERVAL_MS)
+        ) {
             bg.lastSavedAt = now
+            bg.lastSavedPositionMs = bg.positionMs
             save(bg)
         }
         bg.wasPlaying = playing
@@ -504,24 +576,33 @@ class PlaybackSession(
         }
     }
 
-    private fun checkpointOf(bg: Background): SyncCheckpoint {
-        val template = bg.handoff.checkpoint
-        val position = bg.positionMs
+    private fun checkpointAt(handoff: BackgroundHandoff, engine: SmilSyncEngine, position: Long): SyncCheckpoint {
+        val template = handoff.checkpoint
         val total = template.totalDurationMs
-        val chapterIndex = bg.handoff.chapters.indexAt(position)
-        return template.copy(
+        val chapter = handoff.chapters.indexAt(position)?.let(handoff.chapters::get)
+        val checkpoint = template.copy(
             audioPositionMs = position,
             progressPercent = if (total > 0L) (position * 100f / total).coerceIn(0f, 100f) else template.progressPercent,
-            activeSentenceId = bg.engine.lookupSmilNode(position)?.fragmentId ?: template.activeSentenceId,
-            chapterIndex = chapterIndex ?: template.chapterIndex,
-            chapterTitle = chapterIndex?.let { bg.handoff.chapters[it]?.title } ?: template.chapterTitle,
+            chapterIndex = chapter?.index ?: template.chapterIndex,
+            chapterTitle = chapter?.title ?: template.chapterTitle,
             updatedAt = clock(),
             isDirty = true,
+        )
+        if (handoff.smilNodes.isEmpty()) {
+            return BookContentLoader.withAudioTrackLocator(checkpoint, handoff.audioTracks)
+        }
+        val node = engine.lookupSmilNode(position) ?: return checkpoint
+        return checkpoint.copy(
+            readingCfi = node.textHref,
+            activeSentenceId = node.fragmentId,
+            chapterProgression = template.chapterProgression.takeIf {
+                template.readingCfi == node.textHref && template.activeSentenceId == node.fragmentId
+            },
         )
     }
 
     private fun save(bg: Background) {
-        val checkpoint = checkpointOf(bg)
+        val checkpoint = checkpointAt(bg.handoff, bg.engine, bg.positionMs)
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 saveCheckpoint(checkpoint)
@@ -550,6 +631,7 @@ class PlaybackSession(
         loadedBook = null
         awaitingMediaSwitchSince = null
         _nowPlaying.value = null
+        lastHandoffTemplate = null
         cancelSleepTimer()
     }
 

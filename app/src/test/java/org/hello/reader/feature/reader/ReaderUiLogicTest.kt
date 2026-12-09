@@ -29,6 +29,26 @@ class ReaderUiLogicTest {
     private val popup = IntSize(600, 120)
 
     @Test
+    fun `jump to audio remains offered while a resolved narration target is off screen`() {
+        assertTrue(shouldShowJumpToAudio(true, NarrationVisibility.OFF_SCREEN, false))
+        assertTrue(shouldShowJumpToAudio(true, NarrationVisibility.OFF_SCREEN, true))
+        assertFalse(shouldShowJumpToAudio(true, NarrationVisibility.VISIBLE, true))
+        assertFalse(shouldShowJumpToAudio(false, NarrationVisibility.OFF_SCREEN, true))
+    }
+
+    @Test
+    fun `jump to audio stays hidden before the narration target resolves`() {
+        assertFalse(shouldShowJumpToAudio(true, NarrationVisibility.UNRESOLVED, false))
+        assertFalse(shouldShowJumpToAudio(true, NarrationVisibility.UNRESOLVED, true))
+    }
+
+    @Test
+    fun `only an active auto scroll temporarily hides jump to audio`() {
+        assertFalse(shouldShowJumpToAudio(true, NarrationVisibility.AUTO_SCROLLING, false))
+        assertTrue(shouldShowJumpToAudio(true, NarrationVisibility.AUTO_SCROLLING, true))
+    }
+
+    @Test
     fun `selection menu sits centered above the selection when there is room`() {
         val anchor = Rect(left = 400f, top = 1000f, right = 600f, bottom = 1040f)
         assertEquals(IntOffset(200, 1000 - 120 - 16), selectionMenuOffset(anchor, window, popup))

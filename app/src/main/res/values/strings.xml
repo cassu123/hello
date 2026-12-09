@@ -376,7 +376,7 @@
     <string name="whats_new_v12_item_3">Saves your reading and listening spot reliably when leaving or pausing the app</string>
     <string name="whats_new_v13_item_1">Play books by voice with Google Assistant ("Okay Google, play a book on Hello") and search your library in Android Auto</string>
     <string name="whats_new_v13_item_2">Configure Skip back and Skip forward intervals (5–120 s) in Settings, synced across the reader, notification, mini-player, and Now Playing widget</string>
-    <string name="whats_new_v13_item_3">Tap the audio progress bar to switch between chapter and book remaining time and progress</string>
+    <string name="whats_new_v13_item_3">Resumes widget playback after closing the app, keeps skip and chapter jumps synced across controls, deduplicates chapter lists, and keeps Back to reading position visible while browsing</string>
     <string name="whats_new_v13_item_4">Holds your page when turning off narration while paused, returns to your open book from widget taps, and restricts media selection to trusted controllers</string>
     <string name="privacy_login_notice">Hello Reader connects directly to your Storyteller server. Your credentials and reading data are never tracked, shared, or processed by us.</string>
     <string name="action_close">Close</string>

@@ -88,6 +88,7 @@ import org.hello.reader.core.util.HardwareKeyDispatcher
 import org.hello.reader.core.util.ReaderPerfTracker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -210,12 +211,11 @@ fun ReaderCanvas(
     backgroundColor: Color = MaterialTheme.colorScheme.background,
     resumedElementId: String? = null,
     onClearResumeHighlight: () -> Unit = {},
-    onActiveElementVisible: (Boolean) -> Unit = {},
+    onNarrationVisibilityChanged: (NarrationVisibility) -> Unit = {},
     /** The gutter between the two pages of a spread, or null when a single page or scroll is shown. */
     onSpreadGutterChanged: (Dp?) -> Unit = {},
     isFollowingNarration: Boolean = true,
     onFollowingNarrationChanged: (Boolean) -> Unit = {},
-    narrationProgress: () -> Float = { 0f },
     fontFamilyName: String? = null,
     customFontUri: String? = null,
     pageProgressionDirection: String = "ltr",
@@ -225,6 +225,7 @@ fun ReaderCanvas(
     chromeVisible: Boolean = false,
     isComicBook: Boolean = isComicBookContent(isFixedLayoutOrComic = false, sentences = sentences),
     onReadingPositionChanged: (String?) -> Unit = {},
+    narrationTarget: NarrationTarget? = activeElementId?.let { NarrationTarget(it, 0f) },
 ) {
     val currentOnSpreadGutter by rememberUpdatedState(onSpreadGutterChanged)
     if (layoutMode != ReadingLayoutMode.PAGED) {
@@ -235,19 +236,28 @@ fun ReaderCanvas(
             ReadingLayoutMode.CONTINUOUS_SCROLL -> ContinuousCanvas(
                 sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
                 decorations, gestures, scrollRequests, onVisibleElementChanged, modifier, resumedElementId, eInkOptimized, onClearResumeHighlight,
-                onActiveElementVisible, isFollowingNarration, onFollowingNarrationChanged,
+                onNarrationVisibilityChanged, isFollowingNarration, onFollowingNarrationChanged,
                 backgroundColor, pageProgressionDirection, onCurrentPageHasImageChanged, onReadingPositionChanged,
+                narrationTarget,
             )
             ReadingLayoutMode.PAGED -> PagedCanvas(
                 sentences, style, paragraphSpacingPx, horizontalMarginPx, activeElementId, initialAnchorElementId, activeColor,
                 decorations, gestures, scrollRequests, onVisibleElementChanged, onPageChanged, pageTurnAnimation, eInkOptimized, twoPageViewMode, backgroundColor, modifier,
-                resumedElementId, onClearResumeHighlight, onActiveElementVisible, currentOnSpreadGutter,
-                isFollowingNarration, onFollowingNarrationChanged, narrationProgress,
+                resumedElementId, onClearResumeHighlight, onNarrationVisibilityChanged, currentOnSpreadGutter,
+                isFollowingNarration, onFollowingNarrationChanged,
                 fontFamilyName, customFontUri, pageProgressionDirection, onCurrentPageHasImageChanged,
                 comicReadingMode, chromeVisible, isComicBook, onReadingPositionChanged,
+                narrationTarget,
             )
         }
     }
+}
+
+enum class NarrationVisibility {
+    UNRESOLVED,
+    VISIBLE,
+    OFF_SCREEN,
+    AUTO_SCROLLING,
 }
 
 @Composable
@@ -267,20 +277,28 @@ private fun ContinuousCanvas(
     resumedElementId: String?,
     eInkOptimized: Boolean,
     onClearResumeHighlight: () -> Unit,
-    onActiveElementVisible: (Boolean) -> Unit,
+    onNarrationVisibilityChanged: (NarrationVisibility) -> Unit,
     isFollowingNarration: Boolean,
     onFollowingNarrationChanged: (Boolean) -> Unit,
     backgroundColor: Color,
     pageProgressionDirection: String,
     onCurrentPageHasImageChanged: (Boolean) -> Unit,
     onReadingPositionChanged: (String?) -> Unit,
+    narrationTarget: NarrationTarget?,
 ) {
     val density = LocalDensity.current
     val listState = rememberLazyListState()
     val indexById = remember(sentences) { sentences.withIndex().associate { it.value.elementId to it.index } }
     val currentOnVisible by rememberUpdatedState(onVisibleElementChanged)
     val currentOnReadingPosition by rememberUpdatedState(onReadingPositionChanged)
+    val currentOnNarrationVisibilityChanged by rememberUpdatedState(onNarrationVisibilityChanged)
     val currentOnImageChanged by rememberUpdatedState(onCurrentPageHasImageChanged)
+    val currentIsFollowing by rememberUpdatedState(isFollowingNarration)
+    val narrationIndex = narrationTarget?.elementId?.let(indexById::get)
+    val currentNarrationIndex by rememberUpdatedState(narrationIndex)
+    var autoScrolling by remember(listState) { mutableStateOf(false) }
+    var viewportRestored by remember(listState, indexById, initialAnchorElementId) { mutableStateOf(false) }
+    val currentViewportRestored by rememberUpdatedState(viewportRestored)
 
     val visibleHasImage by remember(sentences, listState) {
         derivedStateOf {
@@ -308,38 +326,39 @@ private fun ContinuousCanvas(
         }
     }
 
-    val isActiveVisible by remember(activeElementId, indexById, listState) {
+    val narrationVisibility by remember(listState) {
         derivedStateOf {
-            val idx = activeElementId?.let(indexById::get)
-            if (idx == null) true
-            else {
-                val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
-                idx in visible
+            val index = currentNarrationIndex
+            val visibleItems = listState.layoutInfo.visibleItemsInfo
+            when {
+                !currentViewportRestored || index == null || visibleItems.isEmpty() -> NarrationVisibility.UNRESOLVED
+                visibleItems.any { it.index == index } -> NarrationVisibility.VISIBLE
+                autoScrolling && currentIsFollowing -> NarrationVisibility.AUTO_SCROLLING
+                else -> NarrationVisibility.OFF_SCREEN
             }
         }
     }
-    LaunchedEffect(isActiveVisible) {
-        onActiveElementVisible(isActiveVisible)
+    LaunchedEffect(narrationVisibility) {
+        currentOnNarrationVisibilityChanged(narrationVisibility)
     }
 
-    LaunchedEffect(listState, activeElementId, indexById) {
-        snapshotFlow { listState.isScrollInProgress }
-            .distinctUntilChanged()
-            .collect { inProgress ->
-                if (!inProgress) {
-                    val idx = activeElementId?.let(indexById::get)
-                    val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
-                    // Not when idx is null: narration is between sentences, and following then
-                    // would drag the reader back as soon as the next sentence starts.
-                    if (idx != null && idx in visible && !isFollowingNarration) {
-                        onFollowingNarrationChanged(true)
-                    }
+    LaunchedEffect(listState) {
+        var wasOnNarration = true
+        snapshotFlow { listState.isScrollInProgress to narrationVisibility }
+            .collect { (inProgress, visibility) ->
+                // Resume following when a settled viewport and a resolved narration location meet.
+                if (inProgress || visibility == NarrationVisibility.UNRESOLVED) return@collect
+                val onNarration = visibility == NarrationVisibility.VISIBLE
+                if (onNarration && !wasOnNarration && !currentIsFollowing) {
+                    onFollowingNarrationChanged(true)
                 }
+                wasOnNarration = onNarration
             }
     }
 
     LaunchedEffect(listState, indexById, initialAnchorElementId) {
         initialAnchorElementId?.let(indexById::get)?.let { listState.scrollToItem(it) }
+        viewportRestored = true
         var firstReport = true
         snapshotFlow { sentences.getOrNull(listState.firstVisibleItemIndex)?.elementId }
             .collect { elementId ->
@@ -348,11 +367,17 @@ private fun ContinuousCanvas(
                 firstReport = false
             }
     }
-    LaunchedEffect(activeElementId, indexById, isFollowingNarration) {
-        val index = activeElementId?.let(indexById::get) ?: return@LaunchedEffect
-        if (isFollowingNarration) {
-            val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
-            if (index !in visible.dropLast(1)) listState.animateScrollToItem(index)
+    LaunchedEffect(listState, narrationIndex, isFollowingNarration, viewportRestored) {
+        if (!viewportRestored) return@LaunchedEffect
+        val index = narrationIndex ?: return@LaunchedEffect
+        val visible = listState.layoutInfo.visibleItemsInfo.map { it.index }
+        if (isFollowingNarration && index !in visible.dropLast(1)) {
+            autoScrolling = true
+            try {
+                listState.animateScrollToItem(index)
+            } finally {
+                autoScrolling = false
+            }
         }
     }
     LaunchedEffect(scrollRequests, indexById) {
@@ -380,9 +405,11 @@ private fun ContinuousCanvas(
             state = listState,
             modifier = Modifier.fillMaxSize(),
             contentPadding = with(density) {
+                // Each text block already has its own inset, which can exceed the chosen margin.
+                val outerMargin = (effectiveMarginPx.toDp() - BlockHorizontalPadding).coerceAtLeast(0.dp)
                 PaddingValues(
-                    start = effectiveMarginPx.toDp() - BlockHorizontalPadding,
-                    end = effectiveMarginPx.toDp() - BlockHorizontalPadding,
+                    start = outerMargin,
+                    end = outerMargin,
                     top = PageTopPadding,
                     bottom = PageBottomPadding,
                 )
@@ -458,11 +485,10 @@ private fun PagedCanvas(
     modifier: Modifier,
     resumedElementId: String?,
     onClearResumeHighlight: () -> Unit,
-    onActiveElementVisible: (Boolean) -> Unit,
+    onNarrationVisibilityChanged: (NarrationVisibility) -> Unit,
     onSpreadGutterChanged: (Dp?) -> Unit,
     isFollowingNarration: Boolean,
     onFollowingNarrationChanged: (Boolean) -> Unit,
-    narrationProgress: () -> Float,
     fontFamilyName: String? = null,
     customFontUri: String? = null,
     pageProgressionDirection: String = "ltr",
@@ -471,6 +497,7 @@ private fun PagedCanvas(
     chromeVisible: Boolean = false,
     isComicBook: Boolean = false,
     onReadingPositionChanged: (String?) -> Unit,
+    narrationTarget: NarrationTarget?,
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
@@ -694,22 +721,25 @@ private fun PagedCanvas(
 
         val scope = rememberCoroutineScope()
 
-        // Helper to navigate to a target spread.
-        // In CURL mode, sets curlSpreadIndex directly without touching the unattached PagerState.
-        // In HorizontalPager mode, schedules scrollToPage / animateScrollToPage on the composed pager.
-        val goToSpread: (Int, Boolean) -> Unit = remember(pagerState, spreadCount, effectiveAnimation, scope) {
+        val scrollPagerToSpread: suspend (Int, Boolean) -> Unit = remember(pagerState, spreadCount, effectiveAnimation) {
             { target, animate ->
                 val clamped = target.coerceIn(0, (spreadCount - 1).coerceAtLeast(0))
-                if (effectiveAnimation == PageTurnAnimation.CURL) {
-                    curlSpreadIndex = clamped
+                if (animate && effectiveAnimation != PageTurnAnimation.NONE) {
+                    pagerState.animateScrollToPage(clamped)
                 } else {
-                    scope.launch {
-                        if (animate && effectiveAnimation != PageTurnAnimation.NONE) {
-                            pagerState.animateScrollToPage(clamped)
-                        } else {
-                            pagerState.scrollToPage(clamped)
-                        }
-                    }
+                    pagerState.scrollToPage(clamped)
+                }
+            }
+        }
+
+        // Helper to navigate to a target spread.
+        // In CURL mode, sets curlSpreadIndex directly without touching the unattached PagerState.
+        val goToSpread: (Int, Boolean) -> Unit = remember(scrollPagerToSpread, spreadCount, effectiveAnimation, scope) {
+            { target, animate ->
+                if (effectiveAnimation == PageTurnAnimation.CURL) {
+                    curlSpreadIndex = target.coerceIn(0, (spreadCount - 1).coerceAtLeast(0))
+                } else {
+                    scope.launch { scrollPagerToSpread(target, animate) }
                 }
             }
         }
@@ -729,34 +759,38 @@ private fun PagedCanvas(
             }
         }
 
-        val currentActiveElementId by rememberUpdatedState(activeElementId)
+        val currentNarrationTarget by rememberUpdatedState(narrationTarget)
         val currentIsFollowing by rememberUpdatedState(isFollowingNarration)
-        val currentNarrationProgress by rememberUpdatedState(narrationProgress)
+        val currentOnNarrationVisibilityChanged by rememberUpdatedState(onNarrationVisibilityChanged)
 
         val narrationIndex = remember(current) { current?.let(::NarrationPageIndex) }
-
-        val isActiveVisible by remember(narrationIndex, isDualPage, effectiveAnimation) {
+        val narrationSpread by remember(narrationIndex, isDualPage) {
             derivedStateOf {
-                val elementId = currentActiveElementId
-                if (elementId == null) true
-                else {
-                    val targetPage = narrationIndex?.pageForNarration(elementId, currentNarrationProgress())
-                    if (targetPage == null) true
-                    else {
-                        val targetSpread = if (isDualPage) targetPage / 2 else targetPage
-                        val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
-                        targetSpread == spread
-                    }
+                currentNarrationTarget?.let { narrationIndex?.pageForNarration(it.elementId, it.progress) }
+                    ?.let { if (isDualPage) it / 2 else it }
+            }
+        }
+        var autoScrolling by remember { mutableStateOf(false) }
+
+        val narrationVisibility by remember(narrationIndex, isDualPage, effectiveAnimation, initialAnchorElementId) {
+            derivedStateOf {
+                val targetSpread = narrationSpread
+                val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
+                when {
+                    !spreadRestored || targetSpread == null -> NarrationVisibility.UNRESOLVED
+                    targetSpread == spread -> NarrationVisibility.VISIBLE
+                    autoScrolling && currentIsFollowing -> NarrationVisibility.AUTO_SCROLLING
+                    else -> NarrationVisibility.OFF_SCREEN
                 }
             }
         }
-        LaunchedEffect(isActiveVisible) {
-            onActiveElementVisible(isActiveVisible)
+        LaunchedEffect(narrationVisibility) {
+            currentOnNarrationVisibilityChanged(narrationVisibility)
         }
 
         // The curl flipper draws turns itself, so the pager does not report them as scrolling.
         var isCurling by remember(effectiveAnimation) { mutableStateOf(false) }
-        LaunchedEffect(current, isDualPage, effectiveAnimation) {
+        LaunchedEffect(current, isDualPage, effectiveAnimation, initialAnchorElementId) {
             // Resume following only when the spread on screen and narration's spread come together
             // (narration reaches this spread, or the reader turns to narration's). A curl does not
             // move the spread until it lands, so a sentence change mid-turn must not count as arriving.
@@ -764,13 +798,11 @@ private fun PagedCanvas(
             snapshotFlow {
                 val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                 val inProgress = if (effectiveAnimation == PageTurnAnimation.CURL) isCurling else (pagerState.isScrollInProgress || isCurling)
-                val targetPage = narrationIndex?.pageForNarration(currentActiveElementId, currentNarrationProgress())
-                Triple(spread, inProgress, targetPage?.let { if (isDualPage) it / 2 else it })
+                Triple(spreadRestored && !inProgress, spread, narrationSpread)
             }
                 .distinctUntilChanged()
-                .collect { (page, inProgress, targetSpread) ->
-                    // Not when targetSpread is null: narration is between sentences.
-                    if (inProgress || targetSpread == null) return@collect
+                .collect { (settled, page, targetSpread) ->
+                    if (!settled || targetSpread == null) return@collect
                     val onNarrationSpread = page == targetSpread
                     if (onNarrationSpread && !wasOnNarrationSpread && !currentIsFollowing) {
                         onFollowingNarrationChanged(true)
@@ -783,7 +815,7 @@ private fun PagedCanvas(
             val requestedAnchor = initialAnchorElementId?.takeIf { it != lastRestoredAnchor }
             val targetPage = (requestedAnchor ?: anchorElementId ?: initialAnchorElementId)?.let {
                 narrationIndex?.pageOf(it)
-            } ?: narrationIndex?.pageForNarration(currentActiveElementId, currentNarrationProgress()) ?: 0
+            } ?: currentNarrationTarget?.let { narrationIndex?.pageForNarration(it.elementId, it.progress) } ?: 0
             val targetSpread = if (isDualPage) targetPage / 2 else targetPage
             val clamped = targetSpread.coerceIn(0, (spreadCount - 1).coerceAtLeast(0))
             if (effectiveAnimation == PageTurnAnimation.CURL) {
@@ -843,21 +875,13 @@ private fun PagedCanvas(
             }
         }
 
-        LaunchedEffect(current, effectiveAnimation, isDualPage) {
+        LaunchedEffect(current, effectiveAnimation, isDualPage, initialAnchorElementId) {
             snapshotFlow {
-                val elementId = currentActiveElementId
-                val following = currentIsFollowing
-                if (!spreadRestored || !following || elementId == null) {
-                    null
-                } else {
-                    val targetPage = narrationIndex?.pageForNarration(elementId, currentNarrationProgress())
-                    targetPage?.let { if (isDualPage) it / 2 else it }
-                }
+                narrationSpread.takeIf { spreadRestored && currentIsFollowing }
             }
                 .distinctUntilChanged()
-                .collect { targetSpread ->
-                    if (targetSpread == null) return@collect
-                    if (!currentIsFollowing) return@collect
+                .collectLatest { targetSpread ->
+                    if (targetSpread == null || !currentIsFollowing) return@collectLatest
                     val spread = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                     if (targetSpread != spread) {
                         if (effectiveAnimation == PageTurnAnimation.CURL) {
@@ -870,14 +894,24 @@ private fun PagedCanvas(
                                     .first { !it }
                             }
                         }
-                        if (!currentIsFollowing) return@collect
+                        if (!currentIsFollowing) return@collectLatest
                         val currentSpreadNow = if (effectiveAnimation == PageTurnAnimation.CURL) curlSpreadIndex else pagerState.currentPage
                         if (targetSpread != currentSpreadNow) {
                             entryEdges.clearAll()
                             if (isGuidedComicMode) {
                                 zoomStateFor(targetSpread).focusEdge(fromEnd = false)
                             }
-                            goToSpread(targetSpread, effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER)
+                            if (effectiveAnimation == PageTurnAnimation.CURL) {
+                                goToSpread(targetSpread, false)
+                            } else {
+                                autoScrolling = true
+                                try {
+                                    val animate = effectiveAnimation == PageTurnAnimation.SLIDE || effectiveAnimation == PageTurnAnimation.COVER
+                                    scrollPagerToSpread(targetSpread, animate)
+                                } finally {
+                                    autoScrolling = false
+                                }
+                            }
                         }
                     }
                 }
@@ -886,7 +920,7 @@ private fun PagedCanvas(
         LaunchedEffect(scrollRequests, current, effectiveAnimation, isDualPage, spreadCount, isGuidedComicMode) {
             scrollRequests.collect { target ->
                 onFollowingNarrationChanged(!target.pauseAutoFollow)
-                narrationIndex?.pageOf(target.elementId)?.let { targetPage ->
+                narrationIndex?.pageForNarration(target.elementId, target.narrationProgress)?.let { targetPage ->
                     val targetSpread = if (isDualPage) targetPage / 2 else targetPage
                     entryEdges.clearAll()
                     if (isGuidedComicMode) {
