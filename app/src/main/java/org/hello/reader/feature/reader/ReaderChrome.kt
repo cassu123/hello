@@ -1,8 +1,11 @@
 package org.hello.reader.feature.reader
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,7 +25,10 @@ import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -50,42 +56,48 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import org.hello.reader.core.model.AudioProgressScope
 import org.hello.reader.core.model.Book
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.progressBarRangeInfo
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.setProgress
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import org.hello.reader.core.engine.reader.ReaderMode
 import org.hello.reader.core.engine.reader.ReaderStateMachine
 import org.hello.reader.feature.library.CoverImage
 import org.hello.reader.feature.library.LibraryFormatters
 import org.hello.reader.ui.components.ProgressLine
+import org.hello.reader.ui.components.SegmentedPills
 import org.hello.reader.ui.theme.Literata
 import org.hello.reader.ui.theme.Radius
 import org.hello.reader.ui.theme.Spacing
@@ -118,6 +130,10 @@ internal data class AudioControls(
     val chapterTicks: List<Float> = emptyList(),
     /** Narration left in the current chapter, when chapters have timing. */
     val chapterRemainingMs: Long? = null,
+    val chapterStartMs: Long? = null,
+    val chapterEndMs: Long? = null,
+    val audioProgressScope: AudioProgressScope = AudioProgressScope.BOOK,
+    val onSelectAudioProgressScope: ((AudioProgressScope) -> Unit)? = null,
     val onPreviousChapter: (() -> Unit)? = null,
     val onNextChapter: (() -> Unit)? = null,
     val onOpenChapters: (() -> Unit)? = null,
@@ -300,11 +316,15 @@ internal fun ReaderToolbar(
         modifier = modifier
             .widthIn(max = 560.dp)
             .fillMaxWidth()
-            .padding(horizontal = Spacing.S, vertical = Spacing.S),
+            .padding(horizontal = Spacing.S, vertical = Spacing.S)
+            .consumeUnhandledTouches(),
     ) {
         Column(Modifier.padding(start = Spacing.M, end = Spacing.M, top = Spacing.S, bottom = Spacing.XS)) {
             if (audio != null) {
-                AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
+                AudioScrubberSection(
+                    controls = audio,
+                    onDraggingChanged = { isScrubbing = it },
+                )
             } else {
                 ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
             }
@@ -318,11 +338,11 @@ internal fun ReaderToolbar(
                 ) {
                     SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
                     Spacer(Modifier.weight(1f))
-                    SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
+                    SkipButton(audio.skipBackSeconds, forward = false, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                     Spacer(Modifier.width(Spacing.XS))
                     PlayPauseButton(audio.isPlaying, audio.onTogglePlayPause, size = 52.dp, corner = 18.dp)
                     Spacer(Modifier.width(Spacing.XS))
-                    SkipButton(audio.skipForwardSeconds, forward = true, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
+                    SkipButton(audio.skipForwardSeconds, forward = true, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
                     Spacer(Modifier.weight(1f))
                     if (onToggleAudioOnlyView != null) {
                         IconButton(onClick = onToggleAudioOnlyView) {
@@ -383,9 +403,14 @@ internal fun ReaderMiniPlayerCard(
         modifier = modifier
             .widthIn(max = 560.dp)
             .fillMaxWidth()
-            .padding(horizontal = Spacing.S, vertical = Spacing.S),
+            .padding(horizontal = Spacing.S, vertical = Spacing.S)
+            .consumeUnhandledTouches(),
     ) {
-        Column(Modifier.padding(start = Spacing.M, end = Spacing.M, top = Spacing.S, bottom = Spacing.XS)) {
+        Column(
+            Modifier
+                .verticalScroll(rememberScrollState())
+                .padding(start = Spacing.M, end = Spacing.M, top = Spacing.S, bottom = Spacing.XS),
+        ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -412,23 +437,26 @@ internal fun ReaderMiniPlayerCard(
                 }
             }
 
-            Box(Modifier.padding(top = 2.dp)) {
-                AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
-            }
+            Spacer(Modifier.height(Spacing.XXS))
+            AudioScrubberSection(
+                controls = audio,
+                isEInk = isEInk,
+                onDraggingChanged = { isScrubbing = it },
+            )
 
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .padding(top = Spacing.XXS),
+                    .padding(top = Spacing.XS),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
                 Spacer(Modifier.weight(1f))
-                SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
+                SkipButton(audio.skipBackSeconds, forward = false, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                 Spacer(Modifier.width(Spacing.XS))
                 PlayPauseButton(audio.isPlaying, audio.onTogglePlayPause, size = 52.dp, corner = 18.dp)
                 Spacer(Modifier.width(Spacing.XS))
-                SkipButton(audio.skipForwardSeconds, forward = true, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
+                SkipButton(audio.skipForwardSeconds, forward = true, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
                 Spacer(Modifier.weight(1f))
                 IconButton(onClick = onOpenAudioOnlyView) {
                     Icon(Icons.Outlined.Headphones, contentDescription = stringResource(R.string.switch_to_audio_player))
@@ -500,7 +528,10 @@ internal fun TabletopAudioControls(
                     .widthIn(max = 560.dp),
             ) {
                 if (audio != null) {
-                    AudioScrubber(audio, onDraggingChanged = { isScrubbing = it })
+                    AudioScrubberSection(
+                        controls = audio,
+                        onDraggingChanged = { isScrubbing = it },
+                    )
                 } else {
                     ProgressLine(status.progress, Modifier.padding(vertical = 6.dp))
                 }
@@ -516,9 +547,9 @@ internal fun TabletopAudioControls(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
                     SpeedPill(audio, onOpenChanged = { isSpeedOpen = it })
-                    SkipButton(audio.skipBackSeconds, forward = false, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
+                    SkipButton(audio.skipBackSeconds, forward = false, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(-audio.skipBackSeconds * 1000L) })
                     PlayPauseButton(audio.isPlaying, audio.onTogglePlayPause, size = 64.dp, corner = 22.dp)
-                    SkipButton(audio.skipForwardSeconds, forward = true, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
+                    SkipButton(audio.skipForwardSeconds, forward = true, size = 48.dp, iconSize = 28.dp, onClick = { audio.onSkipBy(audio.skipForwardSeconds * 1000L) })
                     if (onToggleAudioOnlyView != null) {
                         IconButton(onClick = onToggleAudioOnlyView) {
                             Icon(Icons.Outlined.Headphones, contentDescription = stringResource(R.string.switch_to_audio_player))
@@ -821,8 +852,11 @@ private fun ControlsSection(
     isTabletop: Boolean,
     modifier: Modifier = Modifier,
 ) {
+    val gap = if (isTabletop) Spacing.S else Spacing.M
     Column(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState()),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Column(Modifier.fillMaxWidth()) {
@@ -842,39 +876,9 @@ private fun ControlsSection(
                 )
             }
         }
-        Spacer(Modifier.height(Spacing.M))
-        AudioScrubber(controls)
-        Row(
-            Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                LibraryFormatters.position(controls.positionMs),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-            )
-            controls.chapterRemainingMs?.let { left ->
-                Text(
-                    rememberLabels().timeLeftInChapter(left),
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = Spacing.XS),
-                )
-            }
-            Text(
-                "−" + LibraryFormatters.position((controls.durationMs - controls.positionMs).coerceAtLeast(0L)),
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                softWrap = false,
-            )
-        }
-        Spacer(Modifier.height(Spacing.M))
+        Spacer(Modifier.height(gap))
+        AudioScrubberSection(controls = controls)
+        Spacer(Modifier.height(gap))
         // Five buttons must still fit a 360dp screen, so they shrink when the chapter buttons show.
         val withChapters = controls.onPreviousChapter != null || controls.onNextChapter != null
         val skipSize = if (withChapters) 48.dp else 56.dp
@@ -889,7 +893,7 @@ private fun ControlsSection(
             SkipButton(controls.skipForwardSeconds, forward = true, size = skipSize, iconSize = skipIcon, onClick = { controls.onSkipBy(controls.skipForwardSeconds * 1000L) })
             controls.onNextChapter?.let { ChapterButton(forward = true, onClick = it) }
         }
-        Spacer(Modifier.height(Spacing.M))
+        Spacer(Modifier.height(gap))
         Row(
             Modifier
                 .fillMaxWidth()
@@ -920,57 +924,430 @@ private fun ChapterButton(forward: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** Seeks on release, so dragging doesn't fire a seek per frame. */
-@Composable
-private fun AudioScrubber(
-    audio: AudioControls,
-    onDraggingChanged: ((Boolean) -> Unit)? = null,
-) {
-    val maxMs = audio.durationMs.coerceAtLeast(1L)
-    var dragging by remember { mutableStateOf<Float?>(null) }
-    val description = stringResource(R.string.playback_position)
-    Slider(
-        value = dragging ?: audio.positionMs.coerceIn(0L, maxMs).toFloat(),
-        onValueChange = {
-            if (dragging == null) onDraggingChanged?.invoke(true)
-            dragging = it
-        },
-        onValueChangeFinished = {
-            dragging?.let { audio.onSeekTo(it.toLong()) }
-            dragging = null
-            onDraggingChanged?.invoke(false)
-        },
-        valueRange = 0f..maxMs.toFloat(),
-        colors = SliderDefaults.colors(inactiveTrackColor = MaterialTheme.colorScheme.outlineVariant),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(28.dp)
-            .chapterTicks(audio.chapterTicks, MaterialTheme.colorScheme.surfaceContainer)
-            .semantics { contentDescription = description },
-    )
+/** Resolved scrubber range and time labels for audio bars (book-wide vs current chapter). */
+internal data class AudioBarDisplay(
+    val effectiveScope: AudioProgressScope,
+    val canToggleScope: Boolean,
+    val rangeStartMs: Long,
+    val elapsedMs: Long,
+    val durationMs: Long,
+    val remainingMs: Long,
+    val ticks: List<Float>,
+    /** Remaining time in the *other* scope (chapter remaining in BOOK mode; book remaining in CHAPTER mode). */
+    val centerTimeLeftMs: Long?,
+)
+
+internal fun AudioControls.audioBarDisplay(): AudioBarDisplay {
+    val chStart = chapterStartMs
+    val chEnd = chapterEndMs
+    val window = if (chStart != null && chEnd != null && chEnd > chStart) chStart..chEnd else null
+    val bookRemaining = (durationMs - positionMs).coerceAtLeast(0L)
+    return if (audioProgressScope == AudioProgressScope.CHAPTER && window != null) {
+        val chDuration = (window.last - window.first).coerceAtLeast(1L)
+        val chElapsed = (positionMs - window.first).coerceIn(0L, chDuration)
+        val chRemaining = (window.last - positionMs).coerceAtLeast(0L)
+        AudioBarDisplay(
+            effectiveScope = AudioProgressScope.CHAPTER,
+            canToggleScope = true,
+            rangeStartMs = window.first,
+            elapsedMs = chElapsed,
+            durationMs = chDuration,
+            remainingMs = chRemaining,
+            ticks = emptyList(),
+            centerTimeLeftMs = bookRemaining,
+        )
+    } else {
+        val bookDuration = durationMs.coerceAtLeast(1L)
+        val bookElapsed = positionMs.coerceIn(0L, bookDuration)
+        AudioBarDisplay(
+            effectiveScope = AudioProgressScope.BOOK,
+            canToggleScope = window != null,
+            rangeStartMs = 0L,
+            elapsedMs = bookElapsed,
+            durationMs = bookDuration,
+            remainingMs = bookRemaining,
+            ticks = chapterTicks,
+            centerTimeLeftMs = window?.let { (it.last - positionMs).coerceAtLeast(0L) } ?: chapterRemainingMs,
+        )
+    }
 }
 
-/** Small notches cut into the track where chapters start. */
-private fun Modifier.chapterTicks(fractions: List<Float>, color: androidx.compose.ui.graphics.Color): Modifier =
-    if (fractions.isEmpty()) {
-        this
+internal data class AudioBarLiveTimes(
+    val elapsedMs: Long,
+    val remainingMs: Long,
+    val centerTimeLeftMs: Long?,
+)
+
+internal fun AudioBarDisplay.liveTimes(
+    dragElapsedMs: Long?,
+    totalBookDurationMs: Long,
+    chapterStartMs: Long?,
+    chapterEndMs: Long?,
+): AudioBarLiveTimes {
+    if (dragElapsedMs == null) {
+        return AudioBarLiveTimes(elapsedMs, remainingMs, centerTimeLeftMs)
+    }
+    val clamped = dragElapsedMs.coerceIn(0L, durationMs)
+    val liveRemaining = (durationMs - clamped).coerceAtLeast(0L)
+    val absMs = rangeStartMs + clamped
+    val liveCenterLeft = when (effectiveScope) {
+        AudioProgressScope.CHAPTER -> (totalBookDurationMs - absMs).coerceAtLeast(0L)
+        AudioProgressScope.BOOK -> if (chapterStartMs != null && chapterEndMs != null && chapterEndMs > chapterStartMs && absMs in chapterStartMs..chapterEndMs) {
+            (chapterEndMs - absMs).coerceAtLeast(0L)
+        } else {
+            null
+        }
+    }
+    return AudioBarLiveTimes(clamped, liveRemaining, liveCenterLeft)
+}
+
+internal fun scrubberValueForDrag(
+    pointerX: Float,
+    downX: Float,
+    thumbInsetPx: Float,
+    usableWidthPx: Float,
+    initialFraction: Float,
+    maxMs: Long,
+    grabbedThumb: Boolean,
+): Float {
+    val safeWidth = usableWidthPx.coerceAtLeast(1f)
+    val safeMax = maxMs.coerceAtLeast(1L)
+    val fraction = if (grabbedThumb) {
+        (pointerX - thumbInsetPx) / safeWidth
     } else {
-        drawWithContent {
-            drawContent()
-            // The track is inset by half the thumb's width at each end.
-            val inset = 2.dp.toPx()
-            val usable = size.width - 2 * inset
-            val tick = Size(2.dp.toPx(), 8.dp.toPx())
-            fractions.forEach { f ->
-                drawRoundRect(
-                    color = color,
-                    topLeft = Offset(inset + usable * f - tick.width / 2, (size.height - tick.height) / 2),
-                    size = tick,
-                    cornerRadius = CornerRadius(tick.width / 2),
+        initialFraction + (pointerX - downX) / safeWidth
+    }
+    return fraction.coerceIn(0f, 1f) * safeMax.toFloat()
+}
+
+private data class ScrubberDrag(
+    val value: Float,
+    val rangeStartMs: Long,
+    val maxMs: Long,
+)
+
+/**
+ * Shared audio scrubber, live elapsed/remaining timestamps, and Chapter / Whole book segmented toggle.
+ */
+@Composable
+private fun AudioScrubberSection(
+    controls: AudioControls,
+    modifier: Modifier = Modifier,
+    isEInk: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
+    onDraggingChanged: ((Boolean) -> Unit)? = null,
+) {
+    val barDisplay = controls.audioBarDisplay()
+    var dragElapsedMs by remember { mutableStateOf<Long?>(null) }
+    val liveTimes = barDisplay.liveTimes(
+        dragElapsedMs = dragElapsedMs,
+        totalBookDurationMs = controls.durationMs,
+        chapterStartMs = controls.chapterStartMs,
+        chapterEndMs = controls.chapterEndMs,
+    )
+    val labels = rememberLabels()
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        AudioScrubber(
+            audio = controls,
+            barDisplay = barDisplay,
+            isEInk = isEInk,
+            onDraggingChanged = onDraggingChanged,
+            onDragElapsedMsChanged = { dragElapsedMs = it },
+        )
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 2.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                LibraryFormatters.position(liveTimes.elapsedMs),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+            val centerText = liveTimes.centerTimeLeftMs?.let { leftMs ->
+                when (barDisplay.effectiveScope) {
+                    AudioProgressScope.CHAPTER -> labels.timeLeftInBook(leftMs)
+                    AudioProgressScope.BOOK -> labels.timeLeftInChapter(leftMs)
+                }
+            }
+            if (centerText != null) {
+                Text(
+                    centerText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .padding(horizontal = Spacing.XS),
+                )
+            }
+            Text(
+                "−" + LibraryFormatters.position(liveTimes.remainingMs),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        val onSelectScope = controls.onSelectAudioProgressScope
+        if (barDisplay.canToggleScope && onSelectScope != null) {
+            Spacer(Modifier.height(Spacing.XS))
+            SegmentedPills(
+                options = listOf(AudioProgressScope.CHAPTER, AudioProgressScope.BOOK),
+                selected = barDisplay.effectiveScope,
+                onSelect = onSelectScope,
+                height = Spacing.Touch,
+                shape = CircleShape,
+                selectedShape = CircleShape,
+                selectedColor = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 320.dp),
+            ) { option, isSelected ->
+                val textRes = when (option) {
+                    AudioProgressScope.CHAPTER -> R.string.audio_scope_chapter
+                    AudioProgressScope.BOOK -> R.string.audio_scope_book
+                }
+                Text(
+                    text = stringResource(textRes),
+                    style = MaterialTheme.typography.labelLarge.copy(
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                    ),
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimaryContainer
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
     }
+}
+
+/**
+ * Drag-only audio scrubber: single taps never jump playback position, while dragging near the
+ * thumb tracks the finger 1:1 and dragging elsewhere on the track scrubs smoothly from the current
+ * position. Seeks on release.
+ */
+@Composable
+private fun AudioScrubber(
+    audio: AudioControls,
+    barDisplay: AudioBarDisplay = audio.audioBarDisplay(),
+    isEInk: Boolean = org.hello.reader.core.util.DeviceProfile.isCurrentDeviceEInk,
+    onDraggingChanged: ((Boolean) -> Unit)? = null,
+    onDragElapsedMsChanged: ((Long?) -> Unit)? = null,
+) {
+    val liveMaxMs = barDisplay.durationMs.coerceAtLeast(1L)
+    var dragState by remember { mutableStateOf<ScrubberDrag?>(null) }
+    val activeMaxMs = dragState?.maxMs ?: liveMaxMs
+    val currentValueMs = (dragState?.value ?: barDisplay.elapsedMs.coerceIn(0L, liveMaxMs).toFloat())
+        .coerceIn(0f, activeMaxMs.toFloat())
+    val fraction = (currentValueMs / activeMaxMs.toFloat()).coerceIn(0f, 1f)
+    val enabled = audio.durationMs > 0L
+
+    val currentBarDisplay by rememberUpdatedState(barDisplay)
+    val currentOnSeekAbsoluteMs by rememberUpdatedState(audio.onSeekTo)
+    val currentOnDraggingChanged by rememberUpdatedState(onDraggingChanged)
+    val currentOnDragElapsedMsChanged by rememberUpdatedState(onDragElapsedMsChanged)
+
+    val primaryColor = MaterialTheme.colorScheme.primary
+    val inactiveColor = MaterialTheme.colorScheme.outlineVariant
+    val tickColor = MaterialTheme.colorScheme.surfaceContainer
+    val description = stringResource(R.string.playback_position)
+
+    val gestureModifier = if (enabled) {
+        Modifier.pointerInput(Unit) {
+            val thumbInsetPx = 8.dp.toPx()
+            val thumbGrabRadiusPx = 36.dp.toPx()
+            val touchSlop = viewConfiguration.touchSlop
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val snapshot = currentBarDisplay
+                val maxMs = snapshot.durationMs.coerceAtLeast(1L)
+                val rangeStartMs = snapshot.rangeStartMs
+                val initialElapsedMs = snapshot.elapsedMs.coerceIn(0L, maxMs)
+                val usableWidth = (size.width - 2f * thumbInsetPx).coerceAtLeast(1f)
+                val initialFraction = (initialElapsedMs / maxMs.toFloat()).coerceIn(0f, 1f)
+                val initialThumbX = thumbInsetPx + initialFraction * usableWidth
+                val grabbedThumb = abs(down.position.x - initialThumbX) <= thumbGrabRadiusPx
+
+                var started = false
+                var valueMs = initialElapsedMs.toFloat()
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!started) {
+                            if (!change.pressed) {
+                                // Ignore taps without horizontal drag so mistaps never jump far away.
+                                change.consume()
+                                break
+                            }
+                            if (event.changes.count { it.pressed } > 1) break
+                            val dx = change.position.x - down.position.x
+                            val dy = change.position.y - down.position.y
+                            if (abs(dy) > touchSlop && abs(dy) > abs(dx)) {
+                                break
+                            }
+                            if (abs(dx) > touchSlop && abs(dx) >= abs(dy)) {
+                                started = true
+                                change.consume()
+                                valueMs = scrubberValueForDrag(
+                                    pointerX = change.position.x,
+                                    downX = down.position.x,
+                                    thumbInsetPx = thumbInsetPx,
+                                    usableWidthPx = usableWidth,
+                                    initialFraction = initialFraction,
+                                    maxMs = maxMs,
+                                    grabbedThumb = grabbedThumb,
+                                )
+                                dragState = ScrubberDrag(valueMs, rangeStartMs, maxMs)
+                                currentOnDraggingChanged?.invoke(true)
+                                currentOnDragElapsedMsChanged?.invoke(valueMs.toLong())
+                            }
+                        } else {
+                            if (!change.pressed) {
+                                change.consume()
+                                currentOnSeekAbsoluteMs(rangeStartMs + valueMs.toLong())
+                                break
+                            }
+                            change.consume()
+                            valueMs = scrubberValueForDrag(
+                                pointerX = change.position.x,
+                                downX = down.position.x,
+                                thumbInsetPx = thumbInsetPx,
+                                usableWidthPx = usableWidth,
+                                initialFraction = initialFraction,
+                                maxMs = maxMs,
+                                grabbedThumb = grabbedThumb,
+                            )
+                            dragState = ScrubberDrag(valueMs, rangeStartMs, maxMs)
+                            currentOnDragElapsedMsChanged?.invoke(valueMs.toLong())
+                        }
+                    }
+                } finally {
+                    if (started) {
+                        dragState = null
+                        currentOnDragElapsedMsChanged?.invoke(null)
+                        currentOnDraggingChanged?.invoke(false)
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
+
+    Canvas(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .then(gestureModifier)
+            .semantics {
+                contentDescription = description
+                progressBarRangeInfo = ProgressBarRangeInfo(
+                    current = currentValueMs,
+                    range = 0f..activeMaxMs.toFloat(),
+                )
+                if (enabled) {
+                    setProgress { target ->
+                        val clamped = target.toLong().coerceIn(0L, activeMaxMs)
+                        currentOnSeekAbsoluteMs(currentBarDisplay.rangeStartMs + clamped)
+                        true
+                    }
+                }
+            },
+    ) {
+        val isDragging = dragState != null
+        val thumbInsetPx = 8.dp.toPx()
+        val usableWidth = (size.width - 2f * thumbInsetPx).coerceAtLeast(1f)
+        val centerY = size.height / 2f
+        val trackHeightPx = (if (isDragging) 6.dp else 4.dp).toPx()
+        val trackTop = centerY - trackHeightPx / 2f
+        val trackRadius = CornerRadius(trackHeightPx / 2f)
+        val thumbX = thumbInsetPx + fraction * usableWidth
+
+        // Inactive track
+        drawRoundRect(
+            color = inactiveColor,
+            topLeft = Offset(thumbInsetPx, trackTop),
+            size = Size(usableWidth, trackHeightPx),
+            cornerRadius = trackRadius,
+        )
+
+        // Active track
+        val activeWidth = (thumbX - thumbInsetPx).coerceAtLeast(0f)
+        if (activeWidth > 0f) {
+            drawRoundRect(
+                color = primaryColor,
+                topLeft = Offset(thumbInsetPx, trackTop),
+                size = Size(activeWidth, trackHeightPx),
+                cornerRadius = trackRadius,
+            )
+        }
+
+        // Chapter notches
+        if (barDisplay.ticks.isNotEmpty()) {
+            val tickWidthPx = 2.dp.toPx()
+            val tickHeightPx = 8.dp.toPx()
+            val tickTop = centerY - tickHeightPx / 2f
+            val tickRadius = CornerRadius(tickWidthPx / 2f)
+            barDisplay.ticks.forEach { f ->
+                val x = thumbInsetPx + usableWidth * f.coerceIn(0f, 1f) - tickWidthPx / 2f
+                drawRoundRect(
+                    color = tickColor,
+                    topLeft = Offset(x, tickTop),
+                    size = Size(tickWidthPx, tickHeightPx),
+                    cornerRadius = tickRadius,
+                )
+            }
+        }
+
+        // Thumb halo while dragging on non-E-Ink displays
+        if (isDragging && !isEInk) {
+            drawCircle(
+                color = primaryColor.copy(alpha = 0.16f),
+                radius = 16.dp.toPx(),
+                center = Offset(thumbX, centerY),
+            )
+        }
+        val thumbRadiusPx = (if (isDragging) 10.dp else 8.dp).toPx()
+        drawCircle(
+            color = tickColor,
+            radius = thumbRadiusPx + 2.dp.toPx(),
+            center = Offset(thumbX, centerY),
+        )
+        drawCircle(
+            color = primaryColor,
+            radius = thumbRadiusPx,
+            center = Offset(thumbX, centerY),
+        )
+    }
+}
+
+/** Consumes unconsumed touches on a floating card surface so mistaps don't reach the page behind it. */
+private fun Modifier.consumeUnhandledTouches(): Modifier = pointerInput(Unit) {
+    awaitEachGesture {
+        awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Main)
+        while (true) {
+            val event = awaitPointerEvent(PointerEventPass.Main)
+            event.changes.forEach { change ->
+                if (!change.isConsumed) change.consume()
+            }
+            if (event.changes.none { it.pressed }) break
+        }
+    }
+}
 
 @Composable
 private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit, size: Dp, corner: Dp) {
@@ -995,7 +1372,7 @@ private fun PlayPauseButton(isPlaying: Boolean, onClick: () -> Unit, size: Dp, c
 
 /** Circular-arrow skip with the seconds printed inside; forward mirrors the arrow. */
 @Composable
-private fun SkipButton(seconds: Int, forward: Boolean, onClick: () -> Unit, size: Dp = 44.dp, iconSize: Dp = 26.dp) {
+private fun SkipButton(seconds: Int, forward: Boolean, onClick: () -> Unit, size: Dp = 48.dp, iconSize: Dp = 28.dp) {
     val description = pluralStringResource(if (forward) R.plurals.skip_forward_seconds else R.plurals.skip_back_seconds, seconds, seconds)
     Box(
         Modifier
@@ -1171,9 +1548,9 @@ private fun ControlChip(
     } else {
         Row(
             modifier
-                .height(40.dp)
-                .widthIn(min = 52.dp)
-                .clip(RoundedCornerShape(20.dp))
+                .height(Spacing.Touch)
+                .widthIn(min = 56.dp)
+                .clip(RoundedCornerShape(Spacing.Touch / 2))
                 .background(container)
                 .clickable(role = Role.Button, onClickLabel = description, onClick = onClick)
                 .padding(horizontal = Spacing.S),

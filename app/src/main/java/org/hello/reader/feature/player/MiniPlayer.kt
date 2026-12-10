@@ -173,8 +173,8 @@ fun MiniPlayer(
                 )
                 Box(
                     Modifier
-                        .size(36.dp)
-                        .clip(RoundedCornerShape(18.dp))
+                        .size(Spacing.Touch)
+                        .clip(RoundedCornerShape(Spacing.Touch / 2))
                         .clickable(role = Role.Button, onClick = onSkipForward)
                         .semantics { contentDescription = skipForwardLabel },
                     contentAlignment = Alignment.Center,
@@ -198,7 +198,7 @@ fun MiniPlayer(
                 val playPause = stringResource(if (nowPlaying.isPlaying) R.string.action_pause else R.string.action_play)
                 Box(
                     Modifier
-                        .size(42.dp)
+                        .size(Spacing.Touch)
                         .clip(RoundedCornerShape(14.dp))
                         .background(MaterialTheme.colorScheme.primary)
                         .clickable(role = Role.Button, onClick = onTogglePlayPause)

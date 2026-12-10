@@ -104,6 +104,7 @@ import org.hello.reader.core.engine.reader.ReaderMode
 import org.hello.reader.core.engine.reader.SyncedPlaybackState
 import org.hello.reader.core.engine.smil.BookChapters
 import org.hello.reader.core.model.AnnotationType
+import org.hello.reader.core.model.AudioProgressScope
 import org.hello.reader.core.model.Book
 import org.hello.reader.core.model.BookAnnotation
 import org.hello.reader.core.model.BookMediaType
@@ -1073,6 +1074,7 @@ private fun audioControlsFor(
         is ReaderMode.ListeningOnly -> AudioSnapshot(mode.isPlaying, mode.audioPositionMs, mode.totalDurationMs, mode.playbackSpeed)
         else -> return null
     }
+    val chapterBounds = chapterAudioBounds(chapters, mode)
     val skipLengths = PlaybackSkipLengths.from(settings)
     return AudioControls(
         isPlaying = playing,
@@ -1090,11 +1092,31 @@ private fun audioControlsFor(
         onCancelSleepTimer = viewModel::cancelSleepTimer,
         chapterTicks = chapters.tickFractions(duration),
         chapterRemainingMs = chapterRemainingMs(chapters, mode),
+        chapterStartMs = chapterBounds?.first,
+        chapterEndMs = chapterBounds?.last,
+        audioProgressScope = settings.audioProgressScope,
+        onSelectAudioProgressScope = { scope ->
+            viewModel.updateSettings { it.copy(audioProgressScope = scope) }
+        },
         onPreviousChapter = if (chapters.hasTiming && chapters.isNavigable) viewModel::previousChapter else null,
         onNextChapter = if (chapters.hasTiming && chapters.isNavigable) viewModel::nextChapter else null,
         sleepAtChapterEnd = sleepAtChapterEnd,
         onSleepAtChapterEnd = if (chapters.hasTiming) viewModel::sleepAtEndOfChapter else null,
     )
+}
+
+/** Timed bounds (`startMs..endMs`) of the chapter containing [mode]'s audio position, or null. */
+internal fun chapterAudioBounds(chapters: BookChapters, mode: ReaderMode): LongRange? {
+    val position = when (mode) {
+        is ReaderMode.ReadaloudSynced -> mode.audioPositionMs
+        is ReaderMode.ListeningOnly -> mode.audioPositionMs
+        else -> return null
+    }
+    val index = chapters.indexAt(position) ?: return null
+    val start = chapters[index]?.startMs ?: return null
+    val end = chapters.nextTimed(index)?.startMs ?: chapters[index]?.endMs ?: return null
+    if (end <= start) return null
+    return start..end
 }
 
 /** Narration left before the next chapter starts (or the current one's last sentence ends). */
